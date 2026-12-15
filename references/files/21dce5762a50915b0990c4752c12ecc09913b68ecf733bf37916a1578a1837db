@@ -1,0 +1,8 @@
+{
+  "admissions": 32,
+  "compute_share": 0.2,
+  "evaluations": 24,
+  "extension_evaluations": 24,
+  "extensions": 8,
+  "loss_disagreement_policy": "warn"
+}

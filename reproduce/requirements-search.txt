@@ -1,0 +1,3 @@
+# Install from the root of the reproduction checkout.
+-c ../environment/search-constraints.txt
+-e .

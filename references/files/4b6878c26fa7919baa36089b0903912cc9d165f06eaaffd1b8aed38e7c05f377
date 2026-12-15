@@ -1,0 +1,234 @@
+"""Julia-only numerical evaluation adapters for the isolated RPA experiment.
+
+Python builds/serializes network structures and trains the policy. It never
+simulates a network or computes its physical loss in this module.
+"""
+
+from dataclasses import asdict
+from pathlib import Path
+import queue
+import threading
+import time
+import zlib
+
+from RL4CRN.parameter_optimization import JuliaOptimizer
+from RL4CRN.search_exploration.engine import atomic_json
+from RL4CRN.search_exploration.evaluation import materialize
+from RL4CRN.search_exploration.store import canonical, fingerprint, BudgetExhausted
+from RL4CRN.search_streams.julia_stream import JuliaFitPool, reserve_joint, settle_joint
+from RL4CRN.utils.results_database import serialize_crn
+
+
+class JuliaRecords:
+    def __init__(self, evaluator, store, failure_loss=1e4):
+        self.evaluator, self.store, self.failure_loss = evaluator, store, float(failure_loss)
+
+    def summary(self, candidate, loss):
+        # Constructing/serializing a network does not call the task evaluator.
+        identity = serialize_crn(materialize(self.evaluator, candidate).state)
+        return {"loss": float(loss) if loss is not None else self.failure_loss,
+            "topology_hash": identity["topology_hash"], "candidate_hash": identity["candidate_hash"],
+            "simulation_complete": loss is not None, "all_rows_correct": None,
+            "evaluation_backend": "julia"}
+
+    def publish_fitted(self, candidate, loss):
+        """Cache an already charged Julia result without another simulation."""
+        summary = self.summary(candidate, loss)
+        key = self.store.evaluation_key(candidate)
+        while True:
+            with self.store.transaction():
+                pending = self.store.inflight.get(key)
+                if pending is None:
+                    self.store.db.execute("INSERT INTO evaluation_summaries VALUES (?,?) "
+                        "ON CONFLICT(key) DO UPDATE SET payload=excluded.payload", (key, canonical(summary)))
+                    self.store._remember(key, summary)
+                    self.store.event("julia_fitted_result_published", {
+                        "key": key, "loss": summary["loss"], "additional_evaluations": 0})
+                    return summary
+            pending.result(timeout=None)
+
+    @staticmethod
+    def packed(summary):
+        return zlib.compress(canonical({"reward": summary["loss"], "evaluation_backend": "julia",
+            "simulation_complete": summary["simulation_complete"],
+            "trajectories_stored": False}).encode())
+
+
+class JuliaDirectPool:
+    def __init__(self, *, project, workers, library, experiment, records, output):
+        self.library, self.experiment, self.records = library, experiment, records
+        self.store = records.store
+        self.slots, self.available = [], queue.Queue()
+        self.compute_seconds = 0.
+        self.lock = threading.Lock()
+        try:
+            for _ in range(workers):
+                worker = JuliaOptimizer(project=project, startup_timeout=240)
+                self.slots.append(worker)
+                self.available.put(worker)
+            atomic_json(Path(output) / "direct_julia_workers.json", [w.info for w in self.slots])
+        except BaseException:
+            self.close()
+            raise
+
+    def run(self, job):
+        candidate = job["candidate"]
+        action, key = self.store.reserve(candidate, "search")
+        if action == "cached":
+            return {"best": {**candidate, **key}, "calls": 0, "cache_hits": 1,
+                    "failures": [], "termination": "completed"}
+        worker = self.available.get()
+        began = time.monotonic()
+        try:
+            model = worker.prepare(self.library.select(candidate["reaction_ids"]), self.experiment)
+            result = worker.optimize(model, [candidate["rates"]], steps=0,
+                method="adagrad", step_policy="feasible", evaluation_limit=1,
+                timeout=None)["results"][0]
+            if result["evaluations"] != 1:
+                raise RuntimeError("Direct Julia evaluation accounting mismatch")
+            summary = self.records.summary(candidate, result.get("best_loss"))
+            self.store.complete(key, summary)
+            self.store.count("julia/direct_joint_evaluations", 1)
+            self.store.count("julia/scenario_solves", result.get("scenario_solves", 0))
+            if result.get("best_loss") is None:
+                self.store.event("julia_direct_failure", {"proposal_id": candidate["proposal_id"],
+                    "status": result["status"], "error": result.get("error")})
+            return {"best": {**candidate, **summary}, "calls": 1, "cache_hits": 0,
+                "failures": [], "termination": "completed", "packed_diagnostics": self.records.packed(summary)}
+        except BaseException as error:
+            self.store.fail(key, str(error))
+            raise
+        finally:
+            with self.lock:
+                self.compute_seconds += time.monotonic() - began
+            self.available.put(worker)
+
+    def close(self):
+        for worker in self.slots:
+            worker.close()
+        self.slots = []
+
+
+class JuliaImmediatePool:
+    def __init__(self, direct, *, project, workers, library, experiment, store,
+                 records, fit_fn, output, seed, per_start=24, bounds=(.001, 100.)):
+        self.direct, self.records, self.store = direct, records, store
+        self.library, self.experiment, self.fit_fn = library, experiment, fit_fn
+        self.seed, self.per_start, self.bounds = seed, per_start, bounds
+        self.slots, self.available = [], queue.Queue()
+        self.fit_seconds, self.lock = 0., threading.Lock()
+        try:
+            for _ in range(workers):
+                worker = JuliaOptimizer(project=project, startup_timeout=240)
+                self.slots.append(worker)
+                self.available.put(worker)
+            atomic_json(Path(output) / "immediate_workers.json", [w.info for w in self.slots])
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def compute_seconds(self):
+        return self.direct.compute_seconds
+
+    def run(self, job):
+        candidate = job["candidate"]
+        if candidate["source"] != "rl":
+            return self.direct.run(job)
+        worker = self.available.get()
+        began = time.monotonic()
+        seed = int(fingerprint({"seed": self.seed, "proposal_id": candidate["proposal_id"],
+                               "purpose": "immediate-four-start"})[:16], 16)
+        try:
+            requested = 4 * self.per_start
+            token, cap = reserve_joint(self.store, requested)
+            used = None
+            try:
+                if cap != requested:
+                    raise RuntimeError("Insufficient capacity for four full starts")
+                def journal_start(item):
+                    self.store.event("immediate_start", {"proposal_id": candidate["proposal_id"], **item})
+                    self.store.count("immediate/starts", 1)
+                fitted = self.fit_fn(worker, self.library, self.experiment, candidate, seed,
+                    self.per_start, self.bounds, journal_start)
+                used = fitted["evaluations"]
+                self.store.count("julia/scenario_solves", fitted["scenario_solves"])
+                self.store.count("immediate/joint_evaluations", used)
+            finally:
+                settle_joint(self.store, token, cap, used)
+            best = fitted["best"]
+            selected = {**candidate, "reaction_ids": fitted["reaction_ids"],
+                "rates": best["best_rates"] if best else [r for _, r in sorted(
+                    zip(candidate["reaction_ids"], candidate["rates"]))]}
+            summary = self.records.publish_fitted(selected, best["best_loss"] if best else None)
+            record = {**selected, **summary, "immediate_fitted": True, "immediate_start_count": 4,
+                "immediate_joint_evaluations": used, "initial_rates": candidate["rates"],
+                "all_starts_failed": best is None}
+            with self.store.transaction():
+                self.store.count("immediate/proposals_completed", 1)
+                self.store.count("immediate/all_starts_failed", int(best is None))
+                self.store.event("immediate_fit", {"proposal_id": candidate["proposal_id"], "seed": seed,
+                    "reaction_ids": fitted["reaction_ids"], "rates": selected["rates"],
+                    "best_start": best["index"] if best else None, "loss": summary["loss"],
+                    "candidate_hash": summary["candidate_hash"], "simulation_complete": summary["simulation_complete"],
+                    "joint_evaluations": used, "additional_evaluations": 0, "evaluation_backend": "julia",
+                    "elapsed_seconds": time.monotonic() - began})
+            return {"best": record, "failures": [], "termination": "completed", "calls": used,
+                "cache_hits": 0, "packed_diagnostics": self.records.packed(summary)}
+        finally:
+            with self.lock:
+                self.fit_seconds += time.monotonic() - began
+            self.available.put(worker)
+
+    def close(self):
+        for worker in self.slots:
+            worker.close()
+        self.slots = []
+
+
+class JuliaBackgroundPool(JuliaFitPool):
+    """Retain selective GA/random fitting, use its Julia loss directly."""
+
+    def __init__(self, *, records, **kwargs):
+        self.records = records
+        super().__init__(canonical_pool=None, **kwargs)
+
+    def run(self, job):
+        fitter = self.available.get()
+        started = time.monotonic()
+        candidate, seed = job["candidate"], job["seed"]
+        stem = fingerprint({"job": job["job_key"], "epoch": job["epoch"]})
+        phases = []
+        output = {"best": None, "calls": 0, "cache_hits": 0, "failures": [], "termination": "completed"}
+        try:
+            result = self._fit(fitter, candidate, seed, self.recipe.evaluations, None, None)
+            phases.append(result)
+            eligible = result["best_rates"] is not None and (result["best_loss"] < candidate["loss"] or job["novel"])
+            with self.lock:
+                extend = eligible and self.extended[job["epoch"]] < self.recipe.extensions and self.admission_limit_unlocked() > 0
+                if extend:
+                    self.extended[job["epoch"]] += 1
+            if extend:
+                result = self._fit(fitter, candidate, seed, self.recipe.extension_evaluations, result, None)
+                phases.append(result)
+            if result["best_rates"] is not None:
+                selected = {**candidate, "reaction_ids": result["reaction_ids"], "rates": result["best_rates"]}
+                summary = self.records.publish_fitted(selected, result["best_loss"])
+                output["best"] = {**selected, **summary}
+                output["packed_diagnostics"] = self.records.packed(summary)
+            output.update(calls=sum(p["evaluations"] for p in phases), phases=len(phases),
+                scenario_solves=sum(p["scenario_solves"] for p in phases),
+                job_seconds=time.monotonic() - started, evaluation_backend="julia")
+            for phase in phases:
+                output["failures"].extend({"status": t["status"], "error": t.get("error")}
+                    for t in phase["traces"] if t["status"] not in ("ok", "evaluation_budget_exhausted", "stalled"))
+            atomic_json(self.output / (stem + ".json"), {"job": job, "phases": phases,
+                "outcome": {k: v for k, v in output.items() if k != "packed_diagnostics"}})
+            return output
+        finally:
+            elapsed = time.monotonic() - started
+            with self.lock:
+                self.compute_seconds += elapsed
+                self.completed_jobs += 1
+                self.job_estimate = max(.001, elapsed if self.completed_jobs == 1 else .8 * self.job_estimate + .2 * elapsed)
+            self.available.put(fitter)

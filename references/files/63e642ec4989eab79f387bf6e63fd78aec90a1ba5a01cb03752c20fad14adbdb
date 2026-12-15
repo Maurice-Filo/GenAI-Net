@@ -1,0 +1,37 @@
+[
+  {
+    "path": "Opto/vendor/optogpt/optogpt/core/models/transformer.py",
+    "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/core/models/transformer.py",
+    "sha256": "c2155cfb19c8f69972d96682b75b7ab6a0da0eacf57c79c36411bec7b503343b"
+  },
+  {
+    "path": "Opto/vendor/optogpt/optogpt/core/datasets/datasets.py",
+    "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/core/datasets/datasets.py",
+    "sha256": "3a90860958c9525f2d933c8efe5360d945a381a66991004c1118f7af4b7cf0b7"
+  },
+  {
+    "path": "Opto/vendor/optogpt/optogpt/core/trains/train.py",
+    "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/core/trains/train.py",
+    "sha256": "3c104925cf983cdc4c6f8c952067a1fbbf59e02fc608e04ac571b01fb50f5367"
+  },
+  {
+    "path": "Opto/vendor/optogpt/optogpt/core/__init__.py",
+    "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/core/__init__.py",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "path": "Opto/vendor/optogpt/optogpt/core/models/__init__.py",
+    "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/core/models/__init__.py",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "path": "Opto/vendor/optogpt/optogpt/core/datasets/__init__.py",
+    "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/core/datasets/__init__.py",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "path": "Opto/vendor/optogpt/optogpt/core/trains/__init__.py",
+    "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/core/trains/__init__.py",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+]

@@ -1,0 +1,43 @@
+"""Opt-in broad screening with CRN-style selective refinement.
+
+Only the separate screening pilot enables this; the immediate-refinement
+campaign keeps its frozen implementation and protocol.
+"""
+from collections import Counter
+
+from .search import topology_key
+
+
+class RefinementSelector:
+    def __init__(self):
+        self.completed = Counter()
+
+    def note(self, materials):
+        self.completed[topology_key(materials)] += 1
+
+    def select(self, records, slots, rng):
+        """Deduplicate cohort; half best, quarter least refined, rest random.
+
+        Use the lowest initial screening loss for duplicate material sequences.
+        Counts persist across cohorts and include inserted LLM refinements.
+        """
+        unique = {}
+        for record in records:
+            key = topology_key(record['materials'])
+            if key not in unique or record['loss'] < unique[key]['loss']:
+                unique[key] = record
+        slots = min(int(slots), len(unique))
+        if slots <= 0:
+            return []
+        best_count, least_count = (slots + 1)//2, slots//4
+        best = sorted(unique, key=lambda k: (unique[k]['loss'], k))[:best_count]
+        remaining = sorted(set(unique)-set(best))
+        least = sorted(remaining, key=lambda k: (self.completed[k], k))[:least_count]
+        remaining = sorted(set(remaining)-set(least))
+        random_count = slots-len(best)-len(least)
+        random_keys = [remaining[int(i)] for i in rng.choice(len(remaining), random_count, replace=False)]
+        selected = [(k, 'best_screening_loss') for k in best]
+        selected += [(k, 'least_previously_refined') for k in least]
+        selected += [(k, 'random') for k in random_keys]
+        return [{**unique[k], 'refinement_selection': role,
+                 'previous_refinements': self.completed[k]} for k, role in selected]

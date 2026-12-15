@@ -1,0 +1,56 @@
+{
+  "classifier": {
+    "atol": 1e-06,
+    "rtol": 1e-06,
+    "solver": "CVODE"
+  },
+  "definition_note": "Paper-extension definitions. Structural objectives follow arXiv:2601.17582; numeric dose curves are explicitly frozen extension definitions because the manuscript does not publish their parameters.",
+  "dose_biphasic": {
+    "atol": 1e-10,
+    "rtol": 1e-10,
+    "solver": "CVODE"
+  },
+  "dose_hill": {
+    "atol": 1e-10,
+    "rtol": 1e-10,
+    "solver": "CVODE"
+  },
+  "dose_ultrasensitive": {
+    "atol": 1e-10,
+    "rtol": 1e-10,
+    "solver": "CVODE"
+  },
+  "oscillator_frequency": {
+    "atol": 1e-10,
+    "rtol": 1e-10,
+    "solver": "CVODE"
+  },
+  "oscillator_mean": {
+    "atol": 1e-10,
+    "rtol": 1e-10,
+    "solver": "CVODE"
+  },
+  "rl4crn": {
+    "batch_size": 1023,
+    "deep_layer_size": 1024,
+    "epochs": 100,
+    "hall_of_fame_size": 30,
+    "n_cpus": 6,
+    "policy_depth": 2,
+    "policy_width": 256,
+    "render_every": 0
+  },
+  "search": {
+    "max_added_reactions": 6,
+    "rate_constant_range": [
+      0.001,
+      100.0
+    ],
+    "seed": 8
+  },
+  "stochastic_rpa": {
+    "atol": 1e-10,
+    "rtol": 1e-10,
+    "solver": "CVODE"
+  }
+}

@@ -1,0 +1,231 @@
+"""Asynchronous optical adaptation of the CRN refinement admission pool.
+
+The owner process reserves each phase, then commits its returned evaluations
+and archive record in completion order. A separate process owns all refinement
+autograd state; it never reads another run or writes the owner's archive.
+"""
+from concurrent.futures import ProcessPoolExecutor
+import hashlib
+import json
+import math
+import multiprocessing
+import os
+import queue
+import time
+
+import numpy as np
+import torch
+
+from .design import spectral_loss
+from .search import topology_key
+from .simulator import Simulator
+from .time_share_refinement import make_refiner, TimeShareScheduler
+
+
+def _initialize_worker(cores):
+    os.sched_setaffinity(0, set(cores))
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
+    global _simulator
+    _simulator = Simulator()
+
+
+class _PhaseMeter:
+    def __init__(self, target, budget, used):
+        self.target = torch.as_tensor(target, dtype=torch.float64)
+        self.budget, self.used, self.job = budget, used, 0
+        self.angles_deg, self.wavelengths_nm = _simulator.angles_deg, _simulator.wavelengths_nm
+        self.rows = []
+
+    @property
+    def remaining(self):
+        return self.budget-self.used
+
+    def evaluate(self, materials, thickness_nm, polarization='s'):
+        if self.remaining < 1:
+            raise RuntimeError('Refinement exceeded its phase reservation')
+        self.used += 1
+        begun = time.monotonic()
+        row = {'local_evaluation': self.used, 'source': self.source,
+               'materials': list(materials), 'thickness_nm': thickness_nm.detach().tolist()}
+        try:
+            spectrum = _simulator.evaluate(materials, thickness_nm, polarization)
+            value = float(spectral_loss(spectrum, self.target).detach())
+            if not math.isfinite(value):
+                raise FloatingPointError('Nonfinite refinement loss')
+            row.update(loss=value, R=spectrum.R.detach().tolist(), T=spectrum.T.detach().tolist())
+        except BaseException as exc:
+            row.update(loss=None, error=f'{type(exc).__name__}: {exc}')
+            raise
+        finally:
+            row.update(seconds=time.monotonic()-begun, finished_monotonic=time.monotonic())
+            self.rows.append(row)
+        return spectrum
+
+
+def _phase(candidate, seed, source, target, allowance, prior=None, recipe=None):
+    begun = time.monotonic()
+    used = prior['total_evaluations'] if prior else 0
+    meter = _PhaseMeter(target, used+allowance, used)
+    fitter = make_refiner(meter, candidate, seed, source, recipe or {})
+    if prior is not None:
+        fitter.states = [{k: np.array(v, dtype=float) if k in ('p', 'gradient', 'accumulator') else v
+                          for k, v in state.items()} for state in prior['states']]
+        fitter.best, fitter.total_evaluations = prior['best'], used
+    error = None
+    try:
+        fitter.phase(allowance)
+    except BaseException as exc:
+        error = f'{type(exc).__name__}: {exc}'
+    return {'rows': meter.rows, 'worker_seconds': time.monotonic()-begun,
+            'worker_pid': os.getpid(), 'worker_affinity': sorted(os.sched_getaffinity(0)),
+            'finished_monotonic': time.monotonic(), 'error': error,
+            'prior': {'states': fitter.checkpoint() if fitter.states else [],
+                      'best': fitter.best, 'total_evaluations': meter.used}}
+
+
+class AsyncTimeShareScheduler(TimeShareScheduler):
+    def __init__(self, recipe, seed):
+        super().__init__(recipe, seed)
+        self.pool = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context('spawn'),
+            initializer=_initialize_worker, initargs=(sorted(os.sched_getaffinity(0)),))
+        self.jobs, self.ready, self.extended = {}, queue.Queue(), {}
+        self.reserved = 0
+        self.worker_pids = set()
+        self.overlapping_jobs = 0
+
+    def _sync_search(self, meter):
+        self.search_seconds = sum(v for k, v in meter.source_seconds.items() if k in
+                                  ['rl_screen', 'ga_screen', 'random_screen'])
+
+    @property
+    def pending(self):
+        return len(self.jobs)
+
+    def admission_limit(self):
+        limit = max(0, math.floor(self.credit()/self.job_estimate)-self.pending)
+        return min(limit, max(0, self.recipe['admissions']-self.pending),
+                   max(0, 1-self.pending) if not self.completed_jobs else self.recipe['admissions'])
+
+    def metrics(self):
+        return {**super().metrics(), 'mode': 'asynchronous_process', 'pending_jobs': self.pending,
+                'reserved_evaluations': self.reserved, 'worker_pids': sorted(self.worker_pids),
+                'jobs_overlapping_numerical_evaluations': self.overlapping_jobs,
+                'worker_affinity_policy': 'same physical core allocation as search owner'}
+
+    def _submit(self, job, meter, allowance, prior=None):
+        self.reserved += allowance
+        job['reserved'] = allowance
+        future = self.pool.submit(_phase, job['candidate'], job['seed'], job['source'],
+                                  meter.target.numpy(), allowance, prior, self.recipe)
+        job['future'] = future
+        future.add_done_callback(lambda f, key=job['key']: self.ready.put((key, f)))
+
+    def run(self, candidates, meter, reserved, commit, journal, cohort):
+        self._sync_search(meter)
+        minimum = self.recipe['initial_evaluations']
+        limit = min(self.admission_limit(), max(0, (meter.remaining-reserved-self.reserved)//minimum))
+        # Like the CRN pool, exclude topologies already undergoing refinement.
+        available = [c for c in candidates if topology_key(c['materials']) not in self.jobs]
+        chosen = self.selector.select(available, limit, self.rng, floor_quality=True)
+        for candidate in chosen:
+            key = topology_key(candidate['materials'])
+            visits = self.selector.completed[key]
+            self.selector.note(candidate['materials'])
+            source = candidate['source'].removesuffix('_screen').removesuffix('_direct')+'_refined'
+            job = {'key': key, 'candidate': candidate, 'visits': visits, 'cohort': cohort,
+                   'source': source, 'worker_seconds': 0., 'evaluations': 0, 'continued': False,
+                   'best': None, 'dispatched_evaluation': meter.used,
+                   'dispatched_monotonic': time.monotonic(),
+                   'screen_count_at_dispatch': sum(v for k, v in meter.source_counts.items() if k.endswith('_screen')),
+                   'seed': int(hashlib.sha256(f'{self.seed}:{key}:{visits}'.encode()).hexdigest()[:8], 16)}
+            self.jobs[key] = job
+            self._submit(job, meter, minimum)
+        return [{'materials': c['materials'], 'selection': c['refinement_selection'],
+                 'status': 'dispatched'} for c in chosen]
+
+    def poll(self, meter, protected, commit, journal):
+        """Settle ready phases; protected includes LLM and remaining cohort slots."""
+        self._sync_search(meter)
+        completed = []
+        while True:
+            try:
+                key, future = self.ready.get_nowait()
+            except queue.Empty:
+                break
+            job = self.jobs[key]
+            result = future.result()
+            rows = result['rows']
+            assert len(rows) <= job['reserved']
+            self.reserved -= job['reserved']
+            self.worker_pids.add(result['worker_pid'])
+            job['worker_seconds'] += result['worker_seconds']
+            self.fit_seconds += result['worker_seconds']
+            job['evaluations'] += len(rows)
+            numerical_count = sum(v for k, v in meter.source_counts.items() if k.endswith('_screen'))
+            job['overlapped'] = numerical_count > job['screen_count_at_dispatch']
+            for row in rows:
+                # Evaluation order is owner collection order. Availability is never backdated.
+                assert meter.remaining-self.reserved-protected >= 1
+                meter.used += 1
+                meter.source_counts[job['source']] += 1
+                meter.source_seconds[job['source']] += row['seconds']
+                record = {**row, 'evaluation': meter.used, 'source': job['source'],
+                          'elapsed_seconds': time.monotonic()-meter.started,
+                          'worker_finished_elapsed_seconds': row['finished_monotonic']-meter.started,
+                          'job': f'{key}:{job["visits"]}'}
+                meter.ledger.write(json.dumps({k: v for k, v in record.items()
+                    if k not in ['R', 'T', 'materials', 'thickness_nm']})+'\n')
+                if row['loss'] is not None:
+                    if job['best'] is None or row['loss'] < job['best']['loss']:
+                        job['best'] = record
+                    if meter.best is None or row['loss'] < meter.best['loss']:
+                        meter.best = record
+                        meter.improvements.write(json.dumps(record, allow_nan=False)+'\n')
+            if result['error']:
+                raise RuntimeError(f'Refinement worker failed after {len(rows)} charged evaluations: {result["error"]}')
+            candidate = job['candidate']
+            extension = self.recipe['continuation_evaluations']
+            if not job['continued']:
+                job['phase_one_loss'] = job['best']['loss']
+                job['improves'] = job['phase_one_loss'] < candidate['loss']
+                eligible = math.isfinite(job['phase_one_loss']) and (job['improves'] or job['visits'] == 0)
+                if (eligible and self.extended.get(job['cohort'], 0) < self.recipe['continuations_per_cohort']
+                    and self.credit() > 0 and meter.remaining-self.reserved-protected >= extension):
+                    job['continued'] = True
+                    self.extended[job['cohort']] = self.extended.get(job['cohort'], 0)+1
+                    self.continuations += 1
+                    self._submit(job, meter, extension, result['prior'])
+                    continue
+            self.completed_jobs += 1
+            elapsed = job['worker_seconds']
+            self.job_estimate = max(.001, elapsed if self.completed_jobs == 1 else .8*self.job_estimate+.2*elapsed)
+            self.dispatched_sources[candidate['source']] += 1
+            self.overlapping_jobs += bool(job['overlapped'])
+            final = {**job['best'], 'evaluation': meter.used, 'evaluations': job['evaluations'],
+                     'refinement_selection': candidate['refinement_selection'],
+                     'original_evaluation': candidate['evaluation'], 'request_round': candidate.get('request_round')}
+            commit(final)
+            details = {'cohort': job['cohort'], 'source': job['source'], 'materials': candidate['materials'],
+                'selection': candidate['refinement_selection'], 'previous_refinements': job['visits'],
+                'initial_loss': candidate['loss'], 'phase_one_loss': job['phase_one_loss'],
+                'final_loss': final['loss'], 'initial_evaluations': self.recipe['initial_evaluations'],
+                'continuation_evaluations': extension if job['continued'] else 0,
+                'continued': job['continued'], 'improved_initial_phase': job['improves'],
+                'first_refinement': job['visits'] == 0, 'evaluations': job['evaluations'],
+                'evaluation': meter.used, 'worker_seconds': elapsed,
+                'time_credit_after_seconds': self.credit(), 'request_round': candidate.get('request_round'),
+                'states': result['prior']['states'], 'worker_pid': result['worker_pid'],
+                'refinement_mode': self.recipe.get('refinement_mode', 'staged'),
+                'starts_normalized': result['prior']['best'].get('starts_normalized'),
+                'worker_affinity': result['worker_affinity'], 'dispatch_evaluation': job['dispatched_evaluation'],
+                'screen_evaluations_during_job': numerical_count-job['screen_count_at_dispatch'],
+                'dispatch_elapsed_seconds': job['dispatched_monotonic']-meter.started,
+                'completion_elapsed_seconds': time.monotonic()-meter.started}
+            journal(details)
+            completed.append({k: v for k, v in details.items() if k != 'states'})
+            del self.jobs[key]
+        return completed
+
+    def close(self):
+        self.pool.shutdown(wait=True, cancel_futures=True)

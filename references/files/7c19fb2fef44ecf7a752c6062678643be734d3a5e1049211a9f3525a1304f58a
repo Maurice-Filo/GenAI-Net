@@ -1,0 +1,251 @@
+"""Separate five-seed pilot of large-cohort optical screening/refinement."""
+import argparse
+from collections import Counter
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def write_json(path, data):
+    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix+'.tmp')
+    temp.write_text(json.dumps(data, indent=2, allow_nan=False)+'\n'); temp.replace(path)
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def prepare(output, reference):
+    from .async_campaign import prepare_harness_home
+    output, reference = Path(output).resolve(), Path(reference).resolve()
+    original = json.loads((reference/'protocol.json').read_text())
+    seeds, cores, target = list(range(5)), list(range(56, 61)), 'two_band'
+    for seed in seeds:
+        p = reference/'targets'/target/'runs'/f'full-seed-{seed:03d}'/'summary.json'
+        assert json.loads(p.read_text())['status'] == 'completed', p
+    config = json.loads(json.dumps(original))
+    output.mkdir(parents=True, exist_ok=False)
+    config.update(schema='opto-screened-cohort-pilot-v1', status='prepared',
+        output=str(output), seeds=seeds, total_runs=len(seeds), physical_core_slots=cores,
+        created_at_utc=datetime.now(timezone.utc).isoformat(),
+        reference_campaign=str(reference), autostart=False, pilot=True)
+    config['targets'] = [e for e in config['targets'] if e['name'] == target]
+    config['stages'] = [{'id': 'screened_full_duplex', 'runs': 5, 'methods': ['full']}]
+    config['numerical_search'].update(cohort_size=1024, mixture={'rl':512, 'ga':256, 'random':256},
+        initial_screening={'mode':'fixed_thickness_then_selective_refinement',
+            'initial_thickness_nm':100., 'refinements_per_cohort':8,
+            'selection':'Deduplicate current cohort by ordered sequence; lowest screening loss per sequence. '
+                        'Four lowest-loss, two least previously refined, two uniformly random remaining sequences. '
+                        'Hash breaks deterministic ties; prior refinement counts persist and include inserted LLM refinements.',
+            'policy_update':'One update from initial RL-screening rewards and archive elites, before selected refinement. '
+                            'Refined outcomes enter the archive/EIL for subsequent cohorts.',
+            'first_refinement_start':'Screened 100 nm vector; three independent log-uniform starts. '
+                                     'LLM supplied designs retain their original refinement procedure.',
+            'tail':'Partial screening cohort and fewer admitted refinements if the remaining unreserved budget is insufficient.'})
+    config['refinement']['evaluations_per_complete_job'] = 404
+    config['resources_and_timing']['proposed_concurrent_worker_slots'] = 5
+    config['resources_and_timing']['affinity'] = 'Five spare physical cores 56..60; one compute thread per run.'
+    config['resources_and_timing']['support_tasks'] = 'Pilot controller/analysis on physical cores 52..55.'
+    config['resources_and_timing']['storage'] = 'Separate repository-local pilot directory; /local0 had more free space at preparation.'
+    config['resources_and_timing']['comparison'] = 'Matched charged evaluations are primary. Wall times descriptive: historical reference on cores 0..31; pilot on spare cores 56..60.'
+    config['communication']['harness_home'] = str(prepare_harness_home(output, original['communication']['credential_home']))
+    config['analysis'] = {
+        'status':'Exploratory five-pair pilot; separate from the ongoing 360-run campaign.',
+        'target_selection':'Two-band reflector, chosen because prior completed 50k trials favored Full duplex over OptoGPT. Seeds are the first five reference seeds, not selected by outcome.',
+        'changes':'Larger screening cohort AND selective numerical refinement; not a single-factor batch-size ablation.',
+        'unchanged':'Target, material tables, physical constraints, simulator, policy architecture/objective, archive, EIL, GA, prompts, LLM provider/model, 4-start/100-update AdaGrad and one-million ceiling.',
+        'cadence':'Same epoch-zero and five-cohort eligibility, one outstanding request, no round limit. Changed cohort cost can change request count; report actual launches, probes, and admissions.',
+        'endpoints':'Best loss at smallest actual evaluation count of all compared paired runs; terminal endpoints and elapsed times separately. No significance claim from pilot.',
+        'reference_model_binding':'Same requested model identifier; record actual binding per request.',
+    }
+    config['validation_artifacts'] = {
+        'tests':'Opto/tests/test_screened_cohort.py and test_async_runner.py: 13 passed before freezing.',
+        'full_size_preflight':'Opto/validation/screened-1024-preflight-20261113; 6000/6000 evaluations, three cohorts, '
+                              '2364 screening evaluations and nine complete 404-evaluation refinements; NumPy reference error 5.55e-17.',
+        'preflight_seed':900100, 'preflight_in_production_analysis':False}
+    config['pilot_note'] = 'User authorized isolated screening pilot; then requested parallelism. Five matched seeds on one target. No original run is stopped, edited or restarted.'
+    for entry in config['targets']:
+        src = reference/'targets'/entry['name']; dst = output/'targets'/entry['name']; dst.mkdir(parents=True)
+        for name in ('target.npy', 'TARGET.csv'):
+            shutil.copyfile(src/name, dst/name)
+        assert digest(dst/'target.npy') == entry['target_sha256']
+        entry['path'] = str(dst)
+    # Preserve the exact production dependencies, prompts, and simulator.
+    shutil.copytree(reference/'source', output/'source', ignore=shutil.ignore_patterns('__pycache__', '.pytest_cache'))
+    changed = ['Opto/async_runner.py', 'Opto/screened_cohort.py', 'Opto/screened_pilot.py', 'Opto/tests/test_screened_cohort.py']
+    for relative in changed:
+        dst = output/'source'/relative; dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT/relative, dst)
+    hashes = {str(p.relative_to(output/'source')):digest(p) for p in sorted((output/'source').rglob('*')) if p.is_file()}
+    write_json(output/'source_sha256.json', hashes)
+    write_json(output/'protocol.json', config)
+    (output/'protocol.sha256').write_text(digest(output/'protocol.json')+'\n')
+    write_json(output/'reference_provenance.json', {
+        'reference':str(reference), 'protocol_sha256':digest(reference/'protocol.json'),
+        'source_manifest_sha256':digest(reference/'source_sha256.json'),
+        'changed_source_files':changed,
+        'reference_summaries':{str(s):digest(reference/'targets'/target/'runs'/f'full-seed-{s:03d}'/'summary.json') for s in seeds}})
+    (output/'logs').mkdir()
+    write_json(output/'progress.json', {'status':'prepared','completed':0,'total':5,'active':[]})
+    print(str(output))
+
+
+def events(path):
+    if not path.exists(): return []
+    rows = []
+    for line in path.read_text().splitlines():
+        try: rows.append(json.loads(line))
+        except json.JSONDecodeError: pass
+    return rows
+
+
+def analyze(output):
+    import numpy as np
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from .ablation_analysis import table
+    from .async_analysis import step_values
+    output=Path(output).resolve();config=json.loads((output/'protocol.json').read_text())
+    reference=Path(config['reference_campaign']);analysis=output/'analysis';analysis.mkdir(exist_ok=True)
+    name=config['targets'][0]['name'];data={};rows=[]
+    for label, root in [('Immediate refinement',reference),('Screen 1,024 / refine 8',output)]:
+        for seed in config['seeds']:
+            p=root/'targets'/name/'runs'/f'full-seed-{seed:03d}'
+            summary=p/'summary.json';progress=p/'progress.json'
+            status=json.loads((summary if summary.exists() else progress).read_text()) if (summary.exists() or progress.exists()) else {}
+            improvements=events(p/'improvements.jsonl')
+            if not improvements: continue
+            cohorts=events(p/'cohorts.jsonl')
+            completed=summary.exists() and status.get('status')=='completed'
+            used=status.get('charged_evaluations',status.get('evaluations',0))
+            if not used: continue
+            data[label,seed]={'events':improvements,'status':status,'cohorts':cohorts,'used':used,'completed':completed}
+            rows.append({'variant':label,'seed':seed,'status':status.get('status'),
+                'charged_evaluations':used,'best_mae':min(r['loss'] for r in improvements if r['evaluation']<=used),
+                'elapsed_seconds':status.get('elapsed_seconds'),'cohorts':status.get('cohorts',status.get('epoch')),
+                'llm_rounds':status.get('llm_rounds',status.get('requests_completed',0))})
+    paired=[s for s in config['seeds'] if all((m,s) in data for m in ['Immediate refinement','Screen 1,024 / refine 8'])]
+    common=min((d['used'] for d in data.values()),default=0)
+    pairs=[]
+    for seed in paired:
+        a,b=[min(r['loss'] for r in data[m,seed]['events'] if r['evaluation']<=common)
+             for m in ['Immediate refinement','Screen 1,024 / refine 8']]
+        pairs.append({'seed':seed,'matched_allowance':common,'immediate_mae':a,'screened_mae':b,'screened_gain':a-b})
+    table(analysis/'endpoints.csv',rows);table(analysis/'paired_endpoints.csv',pairs)
+    plt.rcParams.update({'font.size':9,'pdf.fonttype':42,'axes.spines.top':False,'axes.spines.right':False})
+    fig,axes=plt.subplots(1,3,figsize=(13,4.1),layout='constrained')
+    colors={'Immediate refinement':'#7b3294','Screen 1,024 / refine 8':'#008837'}
+    for label,color in colors.items():
+        selected=[data[label,s] for s in paired]
+        if not selected: continue
+        start=max(d['events'][0]['evaluation'] for d in selected)
+        if start<=common:
+            grid=np.linspace(start,common,250)
+            values=np.array([step_values(d['events'],grid,'evaluation') for d in selected])
+            q=np.quantile(values,[.25,.5,.75],axis=0)
+            axes[0].step(grid,q[1],where='post',color=color,label=f'{label} (n={len(selected)})')
+            axes[0].fill_between(grid,q[0],q[2],step='post',color=color,alpha=.15)
+        for seed in paired:
+            d=data[label,seed]
+            axes[1].step([r['evaluation'] for r in d['events'] if r['evaluation']<=common],
+                         [r['loss'] for r in d['events'] if r['evaluation']<=common],where='post',color=color,alpha=.45,lw=.8)
+            count=0;x=[0];y=[0]
+            for c in d['cohorts']:
+                if c['evaluation']>common: break
+                count+=c.get('screened_proposals',len(c['rewards']))
+                x.append(c['evaluation']);y.append(count)
+            axes[2].step(x,y,where='post',color=color,alpha=.55,lw=1)
+    for ax in axes:
+        ax.grid(alpha=.18);ax.set_xlabel('Charged spectrum evaluations');ax.ticklabel_format(axis='x',style='sci',scilimits=(0,0))
+    axes[0].set(title='A  Median and IQR',ylabel='Best spectral MAE',yscale='log')
+    axes[1].set(title='B  Individual matched seeds',ylabel='Best spectral MAE',yscale='log')
+    axes[2].set(title='C  Numerical proposals evaluated',ylabel='Cumulative proposal count')
+    if paired: axes[0].legend(fontsize=7,frameon=False)
+    done=sum(d['completed'] for (label,_),d in data.items() if label=='Screen 1,024 / refine 8')
+    fig.suptitle(f'Two-band reflector: separate screening pilot | {done}/5 completed | common allowance {common:,}\n'
+                 'Initial proposals are counted once; refinement iterates and LLM proposals excluded from panel C.',fontsize=10)
+    for suffix in ['pdf','png']:fig.savefig(analysis/f'screening_comparison.{suffix}',dpi=160)
+    plt.close(fig)
+    write_json(analysis/'summary.json',{'completed':done,'total':5,'matched_allowance':common,'paired_seeds':paired,
+        'endpoint_comparison':pairs,'note':'Exploratory joint change to cohort size and refinement allocation; not pooled into the main campaign.'})
+    return done
+
+
+def controller(output):
+    output=Path(output).resolve();config=json.loads((output/'protocol.json').read_text())
+    lock=(output/'controller.lock').open('a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    assert digest(output/'protocol.json')==(output/'protocol.sha256').read_text().strip()
+    for rel,expected in json.loads((output/'source_sha256.json').read_text()).items():
+        assert digest(output/'source'/rel)==expected,rel
+    os.sched_setaffinity(0,{52,53,54,55})
+    env=dict(os.environ);env.pop('OPTO_SPEND_GUARD',None)
+    env.update(PYTHONPATH=str(output/'source'),OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1',
+               MKL_NUM_THREADS='1',NUMEXPR_NUM_THREADS='1',MPLCONFIGDIR=str(output/'mpl-cache'))
+    name=config['targets'][0]['name'];active={};outcomes=[];begun=time.monotonic();last_save=last_analysis=0.
+    analysis_process=None
+    def save(status):
+        write_json(output/'progress.json',{'status':status,'pid':os.getpid(),'total':len(config['seeds']),
+            'completed':sum(r['status']=='completed' for r in outcomes),'outcomes':outcomes,
+            'elapsed_seconds':time.monotonic()-begun,'updated_at_utc':datetime.now(timezone.utc).isoformat(),
+            'active':[{k:v for k,v in r.items() if k not in ['process','log']} for r in active.values()],
+            'disk_free_bytes':shutil.disk_usage(output).free})
+    def launch_analysis():
+        nonlocal analysis_process
+        if analysis_process is not None and analysis_process.poll() is None:return
+        with (output/'logs/analysis.log').open('a') as log:
+            analysis_process=subprocess.Popen([sys.executable,'-m',config.get('controller_module','Opto.screened_pilot'),'analyze','--output',str(output)],
+                cwd=output/'source',env=env,stdout=log,stderr=subprocess.STDOUT)
+    try:
+        for seed,core in zip(config['seeds'],config['physical_core_slots']):
+            p=output/'targets'/name/'runs'/f'full-seed-{seed:03d}'
+            if p.exists():raise RuntimeError(f'Refusing implicit restart: {p}')
+            log=(output/'logs'/f'full-seed-{seed:03d}.log').open('w')
+            cmd=[sys.executable,'-m','Opto.async_worker','--output',str(output),'--target',name,'--method','full',
+                 '--seed',str(seed),'--core',str(core),'--started',str(time.monotonic()),'--live']
+            process=subprocess.Popen(cmd,cwd=output/'source',env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+            active[seed]={'seed':seed,'core':core,'pid':process.pid,'process':process,'log':log}
+        save('running')
+        while active:
+            for seed,r in list(active.items()):
+                rc=r['process'].poll()
+                if rc is None:continue
+                r['log'].close();del active[seed]
+                f=output/'targets'/name/'runs'/f'full-seed-{seed:03d}'/'summary.json'
+                status=json.loads(f.read_text()).get('status') if f.exists() else 'failed'
+                outcomes.append({'seed':seed,'status':status,'returncode':rc})
+            now=time.monotonic()
+            if now-last_save>=5:save('running');last_save=now
+            if now-last_analysis>=120:launch_analysis();last_analysis=now
+            time.sleep(1)
+        if analysis_process is not None:analysis_process.wait()
+        launch_analysis()
+        if analysis_process.wait()!=0:write_json(output/'analysis_error.json',{'note':'Raw data retained; see analysis log.'})
+        save('completed' if all(r['status']=='completed' and r['returncode']==0 for r in outcomes) else 'completed_with_errors')
+    except BaseException as exc:
+        save('controller_error');write_json(output/'controller_error.json',{'error':str(exc)});raise
+    finally:
+        for r in active.values():
+            if r['process'].poll() is None:os.killpg(r['pid'],signal.SIGTERM)
+            r['log'].close()
+        lock.close()
+
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('command',choices=['prepare','controller','analyze'])
+    p.add_argument('--output',required=True);p.add_argument('--reference',default=str(ROOT/'Opto/runs/async-1m-20261113'))
+    a=p.parse_args()
+    if a.command=='prepare':prepare(a.output,a.reference)
+    elif a.command=='controller':controller(a.output)
+    else:analyze(a.output)

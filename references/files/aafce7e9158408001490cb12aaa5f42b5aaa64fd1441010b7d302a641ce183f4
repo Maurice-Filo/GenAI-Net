@@ -1,0 +1,79 @@
+"""Ordered structures and thickness refinement, independent of the CRN harness."""
+import numpy as np
+import torch
+from .materials import MATERIALS
+
+EOS = len(MATERIALS)
+THICKNESS_SCALE_NM = 100.0
+MIN_THICKNESS_NM, MAX_THICKNESS_NM = 10.0, 500.0
+
+
+def action_mask(sequence, min_layers=1, max_layers=20):
+    """True denotes admissible action; materials may recur at nonadjacent positions."""
+    if not 1 <= min_layers <= max_layers or len(sequence) > max_layers:
+        raise ValueError("Invalid layer-count bounds or sequence length")
+    if any(m not in MATERIALS for m in sequence):
+        raise ValueError("Unknown material")
+    mask = np.ones(len(MATERIALS) + 1, dtype=bool)
+    if sequence:
+        mask[MATERIALS.index(sequence[-1])] = False
+    mask[EOS] = len(sequence) >= min_layers
+    if len(sequence) == max_layers:
+        mask[:] = False
+        mask[EOS] = True
+    return mask
+
+
+def spectral_loss(spectrum, target, metric="mae"):
+    residual = spectrum.vector() - target
+    if metric == "mae":
+        return residual.abs().mean()
+    if metric == "mse":
+        return residual.square().mean()
+    raise ValueError("Metric must be mae or mse")
+
+
+def refine(simulator, materials, target, starts=None, steps=100, lr=0.1, metric="mae", polarization="s"):
+    """Projected AdaGrad on d_nm / 100. Count every evaluated iterate.
+
+    This implements a validation primitive, not a campaign scheduler or an RL update.
+    Explicit starts are arrays of dimensionless thicknesses, not physical nm.
+    """
+    if not materials or any(m not in MATERIALS for m in materials):
+        raise ValueError("A nonempty valid material sequence is required")
+    if steps < 0 or lr <= 0:
+        raise ValueError("steps must be nonnegative and lr must be positive")
+    if starts is None:
+        starts = [np.ones(len(materials))]
+    target = torch.as_tensor(target, dtype=torch.float64)
+    if target.shape != (len(simulator.angles_deg), 2 * len(simulator.wavelengths_nm)) or not torch.isfinite(target).all():
+        raise ValueError("Target must match the simulator's angles and concatenated R/T grid")
+    best = {"loss": float('inf'), "thickness_nm": None, "evaluations": 0, "histories": []}
+    lo, hi = MIN_THICKNESS_NM / THICKNESS_SCALE_NM, MAX_THICKNESS_NM / THICKNESS_SCALE_NM
+    for start in starts:
+        p = torch.tensor(np.asarray(start), dtype=torch.float64, requires_grad=True)
+        if p.shape != (len(materials),) or not torch.isfinite(p).all() or (p < lo).any() or (p > hi).any():
+            raise ValueError("Initial normalized thicknesses must have one entry per layer in [0.1, 5]")
+        optimizer = torch.optim.Adagrad([p], lr=lr)
+        history = []
+        for iteration in range(steps + 1):
+            optimizer.zero_grad()
+            spectrum = simulator.evaluate(materials, p * THICKNESS_SCALE_NM, polarization)
+            loss = spectral_loss(spectrum, target, metric)
+            best['evaluations'] += 1
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Nonfinite spectrum/loss during parameter refinement")
+            value = loss.item(); history.append(value)
+            if value < best['loss']:
+                best.update(loss=value, thickness_nm=(p.detach() * THICKNESS_SCALE_NM).tolist(),
+                            R=spectrum.R.detach().cpu().tolist(), T=spectrum.T.detach().cpu().tolist())
+            if iteration == steps:
+                break
+            loss.backward()
+            if not torch.isfinite(p.grad).all():
+                raise FloatingPointError("Nonfinite thickness gradient")
+            optimizer.step()
+            with torch.no_grad():
+                p.clamp_(lo, hi)
+        best['histories'].append(history)
+    return best

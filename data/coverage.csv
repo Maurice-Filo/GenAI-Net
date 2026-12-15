@@ -1,0 +1,56 @@
+item,manuscript_page,topic,product,archive_input
+Figure 1,3,Architecture overview,Supplied diagram,method/Figure1.pdf
+Figure 2,8,Archive and search components,Supplied diagram,method/Figure2.pdf
+Table 1,11,Asynchronous search cycle,Supplied description,method/table-01.txt
+Table 2,14,Optical reference stacks,Computed or tabulated from records,optics/targets
+Figure 3,15,Numerical-only RPA comparison,Rendered from records,crn/numerical_comparison
+Figure 4,17,Directional communication and qualifying structures,Rendered from records,crn/communication_diversity_proposal
+Figure 5,18,LLM proposals and archive admissions,Rendered from records,crn/communication_diversity_proposal
+Figure 6,19,Logic elite imitation,Rendered from records,crn/eil_ablation
+Figure 7,20,Logic robustness and RPA mechanistic screens,Rendered from records,crn/pooled320 + crn/results_figure_proposal
+Figure 8,21,Logic policy ablation at matched charged evaluations,Rendered from records,policy/checkpoints.csv + policy/matched.json + policy/terminal- + policy/figure9_robust_counts.csv
+Figure 9,22,50-seed Logic confirmation,Rendered from records,crn/logic_four_arm_50seed
+Figure 10,23,"Cross-task breadth, reference and local-model comparisons",Rendered from records,crn/breadth_numerical_proposal + crn/genainet_comparison + crn/qwen_comparison
+Table 3,24,"Cross-task breadth, reference and local-model comparisons",Computed or tabulated from records,crn/breadth_independent_proposal + crn/parity_performance
+Figure 11,24,Optical matched wall time,Rendered from records,optics/improvements.json + optics/paired_walltime_endpoints.csv
+Figure 12,25,Distinct optical designs across thresholds,Rendered from records,optics/design_score_distributions
+Figure 13,26,Optical channel ablation,Rendered from records,optics/improvements.json + optics/independent_llm.json + optics/endpoints.csv
+Table 4,32,Policy parameter counts,Computed or tabulated from records,method/TMLR_v56_architecture_audit.csv
+Table 5,33,Structural search and parameter refinement settings,Supplied configuration table,method/TMLR_v56_tables_3_and_4.tex
+Table 6,36,Structural search and parameter refinement settings,Supplied configuration table,method/TMLR_v56_tables_3_and_4.tex
+Figure 14,38,"Cross-task breadth, reference and local-model comparisons",Rendered from records,crn/breadth_numerical_proposal + crn/genainet_comparison + crn/qwen_comparison
+Figure 15,39,Numerical-only RPA comparison,Rendered from records,crn/numerical_comparison
+Figure 16,39,Primary RPA and Logic endpoint and convergence comparisons,Rendered from records,crn/convergence
+Table 7,40,Numerical-only RPA comparison,Computed or tabulated from records,crn/endpoints
+Table 8,41,Primary RPA and Logic endpoint and convergence comparisons,Computed or tabulated from records,crn/endpoints + crn/pooled320
+Table 9,41,Primary RPA and Logic endpoint and convergence comparisons,Computed or tabulated from records,crn/communication_diversity_proposal
+Table 10,42,Numerical-only RPA comparison,Computed or tabulated from records,crn/endpoints + crn/numerical_comparison
+Table 11,42,Primary RPA and Logic endpoint and convergence comparisons,Computed or tabulated from records,crn/communication_diversity_proposal
+Table 12,42,"Original Logic portfolios, subnetworks and 320-draw robustness",Computed or tabulated from records,crn/communication_diversity_proposal + crn/pooled320
+Figure 17,43,"Immediate refinement at matched evaluations, communication",Rendered from records,crn/immediate
+Figure 18,43,"Immediate refinement at matched evaluations, elite imitation",Rendered from records,crn/immediate
+Table 13,44,"Original Logic portfolios, subnetworks and 320-draw robustness",Computed or tabulated from records,crn/endpoints + crn/pooled320
+Table 14,45,"Original Logic portfolios, subnetworks and 320-draw robustness",Computed or tabulated from records,crn/endpoints + crn/pooled320
+Figure 19,46,Exact maxRPA structural certificates,Rendered from records,crn/maxrpa_audit
+Figure 20,47,RPA prompt ablation,Rendered from records,crn/prompt_ablation
+Figure 21,48,"Original Logic portfolios, subnetworks and 320-draw robustness",Rendered from records,crn/pooled320
+Table 15,48,RPA proposal routes and component endpoints,Computed or tabulated from records,crn/endpoints/rpa_components.csv
+Figure 22,49,RPA proposal routes and component endpoints,Rendered from records,crn/results_figure_proposal
+Table 16,49,"Cross-task breadth, reference and local-model comparisons",Computed or tabulated from records,crn/breadth_numerical_proposal + crn/genainet_comparison + crn/qwen_comparison
+Figure 23,50,Four-input parity,Rendered from records,crn/parity_performance
+Figure 24,50,Four-input parity,Rendered from records,crn/parity_performance
+Table 17,51,Local Qwen insertions and timeout comparison,Computed or tabulated from records,crn/qwen_comparison
+Figure 25,51,Local Qwen insertions and timeout comparison,Rendered from records,crn/qwen_comparison
+Figure 26,52,Optical geometry,Supplied diagram,method/TMLR_v60_optical_geometry.pdf
+Figure 27,54,Optical refinement strategies,Rendered from records,optics/time-share-best-full-refinement-two-band-20261113
+Table 18,55,Optical channel ablation,Computed or tabulated from records,optics/endpoints.csv + optics/statistics.json
+Figure 28,56,Refined feedback and independent union at matched evaluations,Rendered from records,optics/charged
+Table 19,57,Matched-worker wall-clock measurements,Computed or tabulated from records,crn/timing
+Table 20,58,RPA component worker-time costs,Computed or tabulated from records,crn/timing
+Table 21,58,Flash and Qwen request outcomes,Computed or tabulated from records,crn/communication_diversity_proposal
+Figure 29,59,LLM proposals and archive admissions,Rendered from records,crn/communication_diversity_proposal
+Table 22,59,Flash and Qwen request outcomes,Computed or tabulated from records,crn/communication_diversity_proposal
+Figure 30,60,"Harness tool usage, token usage and costs",Rendered from records,crn/token_costs
+Figure 31,61,"Harness tool usage, token usage and costs",Rendered from records,crn/token_costs
+Table 23,64,Model identifiers and execution dates,Supplied description,method/table-23.txt
+Table 24,64,AI-use disclosure,Supplied description,method/table-24.txt

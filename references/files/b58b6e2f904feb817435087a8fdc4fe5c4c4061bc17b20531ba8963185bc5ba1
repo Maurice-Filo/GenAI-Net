@@ -1,0 +1,393 @@
+{
+  "retrieved_utc": "2026-11-11T16:26:40.863799+00:00",
+  "files": [
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "README.md",
+      "local_path": "vendor/optogpt/README.md",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/README.md",
+      "sha256": "aab24253fe52c5f1860c5dfcdcc5d40b7b3c47795a971593ba97cea3a7761e18",
+      "bytes": 2418
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/README.md",
+      "local_path": "vendor/optogpt/optogpt/README.md",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/README.md",
+      "sha256": "7167e2ab171df41c409c6c122243fc511a356e614f65ff59d275715c11658880",
+      "bytes": 8067
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/core/datasets/sim.py",
+      "local_path": "vendor/optogpt/optogpt/core/datasets/sim.py",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/core/datasets/sim.py",
+      "sha256": "9885522d02cecc8bbef3dd22957c01f06f03950a7ee76d846489b89bfe5ebfeb",
+      "bytes": 3089
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/analysis_optogpt.ipynb",
+      "local_path": "vendor/optogpt/optogpt/analysis_optogpt.ipynb",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/analysis_optogpt.ipynb",
+      "sha256": "bd6a71ee6aaed3f195a9b25f26f1a4a8987a88fa554f0f75130b27180495fd8a",
+      "bytes": 989276
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/Al.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/Al.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/Al.csv",
+      "sha256": "18541bdaad1b00123d873b32f9a88167bbdfc22d25786b341a053e7dc5bcb7ff",
+      "bytes": 29726
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/Ag.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/Ag.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/Ag.csv",
+      "sha256": "84f679a12e3e0d8e4690569f46f83ce734e91a21377d663cdd443a7d49167f66",
+      "bytes": 29658
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/Al2O3.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/Al2O3.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/Al2O3.csv",
+      "sha256": "84601b6a0447d7c005fe9c5f14390718e045eba6a2b7ffb364dd7de86a7a863f",
+      "bytes": 20808
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/AlN.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/AlN.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/AlN.csv",
+      "sha256": "3495ed939d8ea023bc3045e59507f7015cb9a1bae5471813531a3111f1007338",
+      "bytes": 22346
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/Ge.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/Ge.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/Ge.csv",
+      "sha256": "9213e1628e0e16a85bc5b3ce750fb80b23ffe7da02cefda04c49811095ed504a",
+      "bytes": 29565
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/HfO2.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/HfO2.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/HfO2.csv",
+      "sha256": "da016570d4924b726132126562b726a1a47df0770049249bcbcbbbd3116d2a6d",
+      "bytes": 23282
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/ITO.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/ITO.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/ITO.csv",
+      "sha256": "374797ce42fd93244e84c706ca1367eadf1b8baf5dfbda3e4c7975ac63b82e44",
+      "bytes": 29599
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/MgF2.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/MgF2.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/MgF2.csv",
+      "sha256": "335b3bee8d255eec7fb94e7d96a675d84dfdf3684cb61bf766c0058ecb19a009",
+      "bytes": 24707
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/MgO.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/MgO.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/MgO.csv",
+      "sha256": "4ac8db8a289e0ff75416d3c425e8a4197042dbdbc181080914c2c7fb2980f7f2",
+      "bytes": 23917
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/Si.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/Si.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/Si.csv",
+      "sha256": "d4dacf64d160bad81e2ee8fd527c7a2c2e000aaae6e989da5af141ef817b4169",
+      "bytes": 29587
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/Si3N4.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/Si3N4.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/Si3N4.csv",
+      "sha256": "dd79e8e5976db29d4a9880f0114399b83405e83b5706a1266c85404c6533e55f",
+      "bytes": 23747
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/SiO2.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/SiO2.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/SiO2.csv",
+      "sha256": "ddc2efadefd61394d636105140ee0aca43883ded79a1b80b5e08cad50eaee2be",
+      "bytes": 24708
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/Ta2O5.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/Ta2O5.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/Ta2O5.csv",
+      "sha256": "f76a3dd9ad7674c2bc8ac589aec2a64e54ae7d69896ab570f7ba3cdbee675fde",
+      "bytes": 22334
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/TiN.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/TiN.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/TiN.csv",
+      "sha256": "067813b2d473b1209f0769f2a58037ee9a4adaecbb09aceb3827b067e911674b",
+      "bytes": 27126
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/TiO2.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/TiO2.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/TiO2.csv",
+      "sha256": "641cb83aea369caf130965f75649a45d2df6b51d386ddcc9448df36137d90d39",
+      "bytes": 21062
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/ZnO.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/ZnO.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/ZnO.csv",
+      "sha256": "beff3f8fa34745d8681bff8bb497e688f109bb5acb64d34f7fc88a8a2bd1f931",
+      "bytes": 29586
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/ZnS.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/ZnS.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/ZnS.csv",
+      "sha256": "507ace59a23beb286067b583ce3681dfa64a6e2db6b845ce975061f057bf477c",
+      "bytes": 26095
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/ZnSe.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/ZnSe.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/ZnSe.csv",
+      "sha256": "a6a75978452a531a5ed8d433c23a51f522042633d44dd8e1724c89b9c1b1d646",
+      "bytes": 29550
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/Glass_Substrate.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/Glass_Substrate.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/Glass_Substrate.csv",
+      "sha256": "13298d6ad3214138a4212e9f8c4a80fc695650d5bc65af58f4105845f25e9a04",
+      "bytes": 22278
+    },
+    {
+      "repository": "taigaoma1997/optogpt",
+      "commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+      "upstream_path": "optogpt/nk/SiO2_Substrate.csv",
+      "local_path": "vendor/optogpt/optogpt/nk/SiO2_Substrate.csv",
+      "url": "https://raw.githubusercontent.com/taigaoma1997/optogpt/cdedef9526bba02c58fa73181802dc7138fa3900/optogpt/nk/SiO2_Substrate.csv",
+      "sha256": "13298d6ad3214138a4212e9f8c4a80fc695650d5bc65af58f4105845f25e9a04",
+      "bytes": 22278
+    },
+    {
+      "repository": "sbyrnes321/tmm",
+      "commit": "9c265c20e2c5f75b5ac46d63ab466665948eb821",
+      "upstream_path": "__init__.py",
+      "local_path": "vendor/tmm/__init__.py",
+      "url": "https://raw.githubusercontent.com/sbyrnes321/tmm/9c265c20e2c5f75b5ac46d63ab466665948eb821/__init__.py",
+      "sha256": "6b9ccea4dcd23cd6b5811bde3ec5796ecae5b9640fdb54b89deb18f9e2ebd7a4",
+      "bytes": 1360
+    },
+    {
+      "repository": "sbyrnes321/tmm",
+      "commit": "9c265c20e2c5f75b5ac46d63ab466665948eb821",
+      "upstream_path": "tmm_core.py",
+      "local_path": "vendor/tmm/tmm_core.py",
+      "url": "https://raw.githubusercontent.com/sbyrnes321/tmm/9c265c20e2c5f75b5ac46d63ab466665948eb821/tmm_core.py",
+      "sha256": "0b6831a436bc2be5f1c035d3aa79a88dcc4c7e000dd32e095f968a51afb35628",
+      "bytes": 44215
+    },
+    {
+      "repository": "sbyrnes321/tmm",
+      "commit": "9c265c20e2c5f75b5ac46d63ab466665948eb821",
+      "upstream_path": "tests.py",
+      "local_path": "vendor/tmm/tests.py",
+      "url": "https://raw.githubusercontent.com/sbyrnes321/tmm/9c265c20e2c5f75b5ac46d63ab466665948eb821/tests.py",
+      "sha256": "d37c6580656d5094c12e84baf7af1d310732b250eeb7fa9430aa73d421c32940",
+      "bytes": 16512
+    },
+    {
+      "repository": "sbyrnes321/tmm",
+      "commit": "9c265c20e2c5f75b5ac46d63ab466665948eb821",
+      "upstream_path": "LICENSE.txt",
+      "local_path": "vendor/tmm/LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/sbyrnes321/tmm/9c265c20e2c5f75b5ac46d63ab466665948eb821/LICENSE.txt",
+      "sha256": "d0446f2bf4cfba6dcb4c5428e02e4181d55b72efb6abd141a889a992601c29e5",
+      "bytes": 1069
+    },
+    {
+      "repository": "sbyrnes321/tmm",
+      "commit": "9c265c20e2c5f75b5ac46d63ab466665948eb821",
+      "upstream_path": "README.rst",
+      "local_path": "vendor/tmm/README.rst",
+      "url": "https://raw.githubusercontent.com/sbyrnes321/tmm/9c265c20e2c5f75b5ac46d63ab466665948eb821/README.rst",
+      "sha256": "9fe8f95ccfddcbe6a55c4adaa46c7780325ce6cff266dc983f0638887d988686",
+      "bytes": 1642
+    },
+    {
+      "repository": "sbyrnes321/tmm",
+      "commit": "9c265c20e2c5f75b5ac46d63ab466665948eb821",
+      "upstream_path": "pyproject.toml",
+      "local_path": "vendor/tmm/pyproject.toml",
+      "url": "https://raw.githubusercontent.com/sbyrnes321/tmm/9c265c20e2c5f75b5ac46d63ab466665948eb821/pyproject.toml",
+      "sha256": "9486e67aa1b76a8291e9044279f9c5bb3bf21d38279884f8ea3f19a15abf2ac7",
+      "bytes": 1012
+    },
+    {
+      "repository": "MLResearchAtOSRAM/tmm_fast",
+      "commit": "7e3895b39a29919374a68231776b2817bc5862e4",
+      "upstream_path": "LICENSE",
+      "local_path": "vendor/tmm_fast_source/LICENSE",
+      "url": "https://raw.githubusercontent.com/MLResearchAtOSRAM/tmm_fast/7e3895b39a29919374a68231776b2817bc5862e4/LICENSE",
+      "sha256": "dcb88c6709158610fb75c9c9c3382af3025932fe0af4127bef55a3a98437df37",
+      "bytes": 1074
+    },
+    {
+      "repository": "MLResearchAtOSRAM/tmm_fast",
+      "commit": "7e3895b39a29919374a68231776b2817bc5862e4",
+      "upstream_path": "README.md",
+      "local_path": "vendor/tmm_fast_source/README.md",
+      "url": "https://raw.githubusercontent.com/MLResearchAtOSRAM/tmm_fast/7e3895b39a29919374a68231776b2817bc5862e4/README.md",
+      "sha256": "2ad7d50e104ddfe4293fdefcc0ff20509a322b1f634659c3b31b5c895140e7ff",
+      "bytes": 10062
+    },
+    {
+      "repository": "MLResearchAtOSRAM/tmm_fast",
+      "commit": "7e3895b39a29919374a68231776b2817bc5862e4",
+      "upstream_path": "pyproject.toml",
+      "local_path": "vendor/tmm_fast_source/pyproject.toml",
+      "url": "https://raw.githubusercontent.com/MLResearchAtOSRAM/tmm_fast/7e3895b39a29919374a68231776b2817bc5862e4/pyproject.toml",
+      "sha256": "62c663b3f522b9c92dd8ab5b7d6861839d9004e5ade7f705a8ca0891621f6d59",
+      "bytes": 2023
+    },
+    {
+      "repository": "MLResearchAtOSRAM/tmm_fast",
+      "commit": "7e3895b39a29919374a68231776b2817bc5862e4",
+      "upstream_path": "tmm_fast/__init__.py",
+      "local_path": "vendor/tmm_fast_source/tmm_fast/__init__.py",
+      "url": "https://raw.githubusercontent.com/MLResearchAtOSRAM/tmm_fast/7e3895b39a29919374a68231776b2817bc5862e4/tmm_fast/__init__.py",
+      "sha256": "32aad16fd08ac2bd3776a70d7060cf751f7e49af75f644665eb22f07057419f8",
+      "bytes": 226
+    },
+    {
+      "repository": "MLResearchAtOSRAM/tmm_fast",
+      "commit": "7e3895b39a29919374a68231776b2817bc5862e4",
+      "upstream_path": "tmm_fast/vectorized_tmm_dispersive_multistack.py",
+      "local_path": "vendor/tmm_fast_source/tmm_fast/vectorized_tmm_dispersive_multistack.py",
+      "url": "https://raw.githubusercontent.com/MLResearchAtOSRAM/tmm_fast/7e3895b39a29919374a68231776b2817bc5862e4/tmm_fast/vectorized_tmm_dispersive_multistack.py",
+      "sha256": "81792a0d55467143271b30cfbe9ca57fe3bddfdaef668465727b4b15c8de2fa8",
+      "bytes": 25884
+    },
+    {
+      "repository": "MLResearchAtOSRAM/tmm_fast",
+      "commit": "7e3895b39a29919374a68231776b2817bc5862e4",
+      "upstream_path": "tmm_fast/vectorized_incoherent_tmm.py",
+      "local_path": "vendor/tmm_fast_source/tmm_fast/vectorized_incoherent_tmm.py",
+      "url": "https://raw.githubusercontent.com/MLResearchAtOSRAM/tmm_fast/7e3895b39a29919374a68231776b2817bc5862e4/tmm_fast/vectorized_incoherent_tmm.py",
+      "sha256": "e3b87976b0aed94e62392ce1f32a9a696519f387b1591e1814b6e4435c5c9863",
+      "bytes": 12729
+    },
+    {
+      "repository": "MLResearchAtOSRAM/tmm_fast",
+      "commit": "7e3895b39a29919374a68231776b2817bc5862e4",
+      "upstream_path": "tmm_fast/plotting_helper.py",
+      "local_path": "vendor/tmm_fast_source/tmm_fast/plotting_helper.py",
+      "url": "https://raw.githubusercontent.com/MLResearchAtOSRAM/tmm_fast/7e3895b39a29919374a68231776b2817bc5862e4/tmm_fast/plotting_helper.py",
+      "sha256": "573a91402523442c5a970e13ff6485feff2bb91c29cb29c274561466ecb396d7",
+      "bytes": 4805
+    },
+    {
+      "repository": "MLResearchAtOSRAM/tmm_fast",
+      "commit": "7e3895b39a29919374a68231776b2817bc5862e4",
+      "upstream_path": "tmm_fast/materials/__init__.py",
+      "local_path": "vendor/tmm_fast_source/tmm_fast/materials/__init__.py",
+      "url": "https://raw.githubusercontent.com/MLResearchAtOSRAM/tmm_fast/7e3895b39a29919374a68231776b2817bc5862e4/tmm_fast/materials/__init__.py",
+      "sha256": "11cca338b20249abd3289659bcf84c7a75ffbbcee5b04c37ff02a7dfab269467",
+      "bytes": 3025
+    },
+    {
+      "repository": "MLResearchAtOSRAM/tmm_fast",
+      "commit": "7e3895b39a29919374a68231776b2817bc5862e4",
+      "upstream_path": "tmm_fast/materials/nAu.txt",
+      "local_path": "vendor/tmm_fast_source/tmm_fast/materials/nAu.txt",
+      "url": "https://raw.githubusercontent.com/MLResearchAtOSRAM/tmm_fast/7e3895b39a29919374a68231776b2817bc5862e4/tmm_fast/materials/nAu.txt",
+      "sha256": "28b37f56a58cfc28f26cb8bffa305988516373c5d24f27cff115852db498685b",
+      "bytes": 25048
+    },
+    {
+      "repository": "MLResearchAtOSRAM/tmm_fast",
+      "commit": "7e3895b39a29919374a68231776b2817bc5862e4",
+      "upstream_path": "tmm_fast/materials/nNb2O5.txt",
+      "local_path": "vendor/tmm_fast_source/tmm_fast/materials/nNb2O5.txt",
+      "url": "https://raw.githubusercontent.com/MLResearchAtOSRAM/tmm_fast/7e3895b39a29919374a68231776b2817bc5862e4/tmm_fast/materials/nNb2O5.txt",
+      "sha256": "bfaf72fef6109b9f342c9a56be8a0c6facd4c6c933e36122b0991b2346e47bb7",
+      "bytes": 30757
+    },
+    {
+      "repository": "MLResearchAtOSRAM/tmm_fast",
+      "commit": "7e3895b39a29919374a68231776b2817bc5862e4",
+      "upstream_path": "tmm_fast/materials/nSiO2.txt",
+      "local_path": "vendor/tmm_fast_source/tmm_fast/materials/nSiO2.txt",
+      "url": "https://raw.githubusercontent.com/MLResearchAtOSRAM/tmm_fast/7e3895b39a29919374a68231776b2817bc5862e4/tmm_fast/materials/nSiO2.txt",
+      "sha256": "4b3610081f35026f8821045eb3d43d35e9d2ec192db30da2e0027b0e2ecc7ca1",
+      "bytes": 30257
+    },
+    {
+      "repository": "MLResearchAtOSRAM/tmm_fast",
+      "commit": "7e3895b39a29919374a68231776b2817bc5862e4",
+      "upstream_path": "tests/test_coherent.py",
+      "local_path": "vendor/tmm_fast_source/tests/test_coherent.py",
+      "url": "https://raw.githubusercontent.com/MLResearchAtOSRAM/tmm_fast/7e3895b39a29919374a68231776b2817bc5862e4/tests/test_coherent.py",
+      "sha256": "e3ba90a2721d24aefde7dc05d01cfc96e058a16fc9fa332b11cbd8a65530624d",
+      "bytes": 9471
+    },
+    {
+      "repository": "MLResearchAtOSRAM/tmm_fast",
+      "commit": "7e3895b39a29919374a68231776b2817bc5862e4",
+      "upstream_path": "tests/test_gradients.py",
+      "local_path": "vendor/tmm_fast_source/tests/test_gradients.py",
+      "url": "https://raw.githubusercontent.com/MLResearchAtOSRAM/tmm_fast/7e3895b39a29919374a68231776b2817bc5862e4/tests/test_gradients.py",
+      "sha256": "97e5c719b5e292d77f9e409a487a1019d271d08d35878355642c3472254501b1",
+      "bytes": 6846
+    }
+  ],
+  "distribution_notes": "The release omits the upstream development environment and contact emails. Licenses, attribution and executable upstream code are preserved."
+}

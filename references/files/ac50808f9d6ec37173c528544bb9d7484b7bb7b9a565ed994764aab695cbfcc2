@@ -1,0 +1,49 @@
+"""Stable differentiable planar-layer optics for nonabsorbing exterior media.
+
+The recursion composes Fresnel amplitudes using exp(+i*k_z*d), whose modulus
+is at most one for passive materials. It never multiplies growing transfer
+matrices or divides by the vanishing transmission of an opaque coating.
+"""
+import torch
+
+
+def interface(n_left, n_right, q_left, q_right, polarization):
+    if polarization == 's':
+        denominator = q_left + q_right
+        return (q_left - q_right) / denominator, 2 * q_left / denominator
+    denominator = n_right.square() * q_left + n_left.square() * q_right
+    return ((n_right.square() * q_left - n_left.square() * q_right) / denominator,
+            2 * n_left * n_right * q_left / denominator)
+
+
+def coherent_amplitudes(n, q, thickness_nm, wavelengths_nm, polarization):
+    """n: [layers,wavelength], q: [angle,layers,wavelength]."""
+    r, t = interface(n[:-1], n[1:], q[:, :-1], q[:, 1:], polarization)
+    reflect, transmit = r[:, -1], t[:, -1]
+    for i in range(n.shape[0] - 3, -1, -1):
+        phase = torch.exp(2j * torch.pi * q[:, i + 1] * thickness_nm[i] / wavelengths_nm)
+        denominator = 1 + r[:, i] * reflect * phase.square()
+        transmit = t[:, i] * transmit * phase / denominator
+        reflect = (r[:, i] + reflect * phase.square()) / denominator
+    # Both exterior media are nonabsorbing, so this power factor holds for s and p.
+    return reflect.abs().square(), transmit.abs().square() * q[:, -1].real / q[:, 0].real
+
+
+def coating_on_glass(n, thickness_nm, angles_rad, wavelengths_nm, polarization):
+    """n contains air, coating materials, transparent glass, and exit air."""
+    if not torch.all(n[[0, -2, -1]].imag == 0):
+        raise ValueError("Stable prototype requires nonabsorbing ambient, substrate and exit media")
+    transverse = n[0][None, :] * torch.sin(angles_rad[:, None])
+    q = torch.sqrt(n[None, :, :].square() - transverse[:, None, :].square())
+    # Passive n+ik and principal sqrt select a forward/decaying wave here.
+    forward_R, forward_T = coherent_amplitudes(n[:-1], q[:, :-1], thickness_nm, wavelengths_nm, polarization)
+    reverse_R, reverse_T = coherent_amplitudes(n[:-1].flip(0), q[:, :-1].flip(1), thickness_nm.flip(0), wavelengths_nm, polarization)
+    rear_r, rear_t = interface(n[-2], n[-1], q[:, -2], q[:, -1], polarization)
+    rear_R = rear_r.abs().square()
+    rear_T = rear_t.abs().square() * q[:, -1].real / q[:, -2].real
+    # Glass k=0: incoherent propagation has unit intensity attenuation, independently
+    # of its thickness. Sum the geometric series of internal intensity reflections.
+    denominator = 1 - reverse_R * rear_R
+    R = forward_R + forward_T * reverse_T * rear_R / denominator
+    T = forward_T * rear_T / denominator
+    return R, T

@@ -1,0 +1,272 @@
+"""Ordered structural policy, regional archive, and charged optical evaluations.
+
+This is an isolated optical adapter, not an alteration of the CRN experiments.
+"""
+from collections import Counter, defaultdict
+import hashlib
+import json
+import math
+from pathlib import Path
+import time
+
+import numpy as np
+import torch
+from torch import nn
+from torch.distributions import Categorical
+
+from .materials import MATERIALS
+from .design import EOS, action_mask, refine, spectral_loss
+from .simulator import Simulator
+
+
+def write_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
+    temporary.replace(path)
+
+
+def topology_key(materials):
+    return hashlib.sha256(json.dumps(list(materials), separators=(",", ":")).encode()).hexdigest()
+
+
+def region(materials):
+    return (len(materials), len(set(materials)))
+
+
+class BudgetExhausted(RuntimeError):
+    pass
+
+
+class MeteredSimulator:
+    """One charge per full forward spectrum, including every refinement iterate.
+
+    There is no evaluation cache in this pilot. Only the main search thread or
+    the queue service at a communication checkpoint calls this object at a time.
+    """
+    def __init__(self, output, target, budget):
+        self.base = Simulator()
+        self.angles_deg, self.wavelengths_nm = self.base.angles_deg, self.base.wavelengths_nm
+        self.target = torch.as_tensor(target, dtype=torch.float64)
+        self.budget, self.used = int(budget), 0
+        self.source = "unassigned"
+        self.job = 0
+        self.best = None
+        self.started = time.monotonic()
+        self.ledger = (Path(output) / "evaluations.jsonl").open("w", buffering=1)
+        self.improvements = (Path(output) / "improvements.jsonl").open("w", buffering=1)
+        self.source_counts = Counter()
+
+    @property
+    def remaining(self):
+        return self.budget - self.used
+
+    def evaluate(self, materials, thickness_nm, polarization="s"):
+        if self.remaining < 1:
+            raise BudgetExhausted("Spectrum evaluation allowance exhausted")
+        self.used += 1
+        self.source_counts[self.source] += 1
+        started = time.monotonic()
+        try:
+            spectrum = self.base.evaluate(materials, thickness_nm, polarization)
+            loss = float(spectral_loss(spectrum, self.target).detach())
+            if not math.isfinite(loss):
+                raise FloatingPointError("Nonfinite optical loss")
+        except Exception as exc:
+            self.ledger.write(json.dumps({"evaluation": self.used, "source": self.source,
+                "job": self.job, "loss": None, "error": type(exc).__name__,
+                "seconds": time.monotonic() - started}) + "\n")
+            raise
+        self.ledger.write(json.dumps({"evaluation": self.used, "source": self.source,
+            "job": self.job, "loss": loss, "seconds": time.monotonic() - started}) + "\n")
+        if self.best is None or loss < self.best["loss"]:
+            thickness = torch.as_tensor(thickness_nm, dtype=torch.float64).detach().cpu().tolist()
+            self.best = {"evaluation": self.used, "elapsed_seconds": time.monotonic() - self.started,
+                         "materials": list(materials), "thickness_nm": thickness,
+                         "loss": loss, "source": self.source,
+                         "R": spectrum.R.detach().cpu().tolist(), "T": spectrum.T.detach().cpu().tolist()}
+            self.improvements.write(json.dumps(self.best, allow_nan=False) + "\n")
+        return spectrum
+
+    def score(self, candidate, source):
+        self.source = source
+        spectrum = self.evaluate(candidate["materials"], candidate["thickness_nm"])
+        return {**candidate, "loss": float(spectral_loss(spectrum, self.target)),
+                "R": spectrum.R.tolist(), "T": spectrum.T.tolist(),
+                "source": source, "evaluation": self.used}
+
+    def refine(self, materials, rng, steps=100, first_nm=None, source="numerical"):
+        required = 4 * (steps + 1)
+        if self.remaining < required:
+            raise BudgetExhausted("Insufficient allowance for a complete four-start refinement")
+        self.source, self.job = source, self.job + 1
+        first = np.ones(len(materials)) if first_nm is None else np.asarray(first_nm) / 100
+        starts = [first, *np.exp(rng.uniform(np.log(.1), np.log(5.), (3, len(materials))))]
+        began = self.used
+        result = refine(self, materials, self.target, starts=starts, steps=steps, lr=.1)
+        if result["evaluations"] != self.used - began:
+            raise RuntimeError("Refinement and spectrum accounting disagree")
+        return {"materials": list(materials), "thickness_nm": result["thickness_nm"],
+                "loss": result["loss"], "R": result["R"], "T": result["T"],
+                "source": source, "evaluation": self.used, "evaluations": self.used - began,
+                "starts_normalized": [s.tolist() for s in starts]}
+
+    def close(self):
+        self.ledger.close()
+        self.improvements.close()
+
+
+class Archive:
+    def __init__(self, capacity=2000, scale=.05):
+        self.capacity, self.scale = capacity, scale
+        self.entries, self.visits, self.region_best = {}, Counter(), {}
+        self.revision = 0
+
+    def quality(self, loss):
+        return math.exp(-min(700., loss / self.scale))
+
+    def add(self, record):
+        key, r = topology_key(record["materials"]), region(record["materials"])
+        quality = self.quality(record["loss"])
+        reward = max(0., quality - self.region_best.get(r, 0.)) + .1 * quality / math.sqrt(1 + self.visits[r])
+        self.visits[r] += 1
+        self.region_best[r] = max(quality, self.region_best.get(r, 0.))
+        previous = self.entries.get(key)
+        if previous is None or record["loss"] < previous["loss"]:
+            self.revision += 1
+            self.entries[key] = {**record, "topology_hash": key, "revision": self.revision}
+            if len(self.entries) > self.capacity:
+                groups = Counter(region(x["materials"]) for x in self.entries.values())
+                removable = [x for x in self.entries.values() if groups[region(x["materials"])] > 1]
+                if not removable:
+                    removable = list(self.entries.values())
+                worst = max(removable, key=lambda x: (x["loss"], -x["revision"], x["topology_hash"]))
+                del self.entries[worst["topology_hash"]]
+        return reward
+
+    def ranked(self, limit=30):
+        return sorted(self.entries.values(), key=lambda x: (x["loss"], x["topology_hash"]))[:limit]
+
+    def context(self, used, budget):
+        best = self.ranked(1)
+        return [len(self.entries) / self.capacity, min(1., len(self.visits) / self.capacity),
+                self.quality(best[0]["loss"]) if best else 0., used / budget]
+
+    def parent(self, rng):
+        groups = defaultdict(list)
+        for entry in self.entries.values():
+            groups[region(entry["materials"])].append(entry)
+        keys = sorted(groups)
+        weights = np.array([(1 + self.visits[r]) ** -.5 for r in keys])
+        selected = keys[int(rng.choice(len(keys), p=weights / weights.sum()))]
+        return groups[selected][int(rng.integers(len(groups[selected])))]
+
+
+def random_sequence(rng):
+    result = []
+    for _ in range(int(rng.integers(1, 21))):
+        allowed = [m for m in MATERIALS if not result or m != result[-1]]
+        result.append(str(rng.choice(allowed)))
+    return result
+
+
+def mutate(parent, rng):
+    materials = list(parent["materials"])
+    edits = []
+    for i in range(len(materials)):
+        for m in MATERIALS:
+            if m != materials[i] and (i == 0 or m != materials[i-1]) and (i+1 == len(materials) or m != materials[i+1]):
+                edits.append(materials[:i] + [m] + materials[i+1:])
+    if len(materials) < 20:
+        for i in range(len(materials) + 1):
+            for m in MATERIALS:
+                if (i == 0 or m != materials[i-1]) and (i == len(materials) or m != materials[i]):
+                    edits.append(materials[:i] + [m] + materials[i:])
+    if len(materials) > 1:
+        for i in range(len(materials)):
+            if i == 0 or i+1 == len(materials) or materials[i-1] != materials[i+1]:
+                edits.append(materials[:i] + materials[i+1:])
+    return edits[int(rng.integers(len(edits)))]
+
+
+def mlp(nin, nout):
+    return nn.Sequential(nn.Linear(nin, 256), nn.ReLU(), nn.Linear(256, 256), nn.Tanh(),
+                         nn.Linear(256, 256), nn.Tanh(), nn.Linear(256, nout))
+
+
+class StructuralPolicy(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.encoder, self.head = mlp(20 * 19, 1024), mlp(1024, 19)
+        self.context_head = nn.Linear(4, 1024, bias=False)
+        nn.init.zeros_(self.context_head.weight)
+        # A neutral material head; the explicit EOS prior gives uniform lengths
+        # at initialization rather than privileging one-layer coatings.
+        nn.init.zeros_(self.head[-1].weight)
+        nn.init.zeros_(self.head[-1].bias)
+        self.optimizer = torch.optim.Adam(self.parameters(), lr=1e-4)
+        self.baseline = 0.
+
+    def distribution(self, prefixes, context):
+        state = torch.full((len(prefixes), 20), EOS, dtype=torch.long)
+        mask = []
+        eos_prior = []
+        for i, prefix in enumerate(prefixes):
+            state[i, :len(prefix)] = torch.tensor([MATERIALS.index(m) for m in prefix], dtype=torch.long)
+            mask.append(action_mask(prefix))
+            # At length l>=1, EOS has prior probability 1/(21-l).
+            eos_prior.append(math.log(17 / (20 - len(prefix))) if 0 < len(prefix) < 20 else 0.)
+        observation = torch.nn.functional.one_hot(state, 19).float().flatten(1)
+        h = self.encoder(observation) + self.context_head(torch.as_tensor(context, dtype=torch.float32))
+        logits = self.head(h)
+        prior = torch.zeros_like(logits)
+        prior[:, EOS] = torch.tensor(eos_prior)
+        return Categorical(logits=(logits + prior).masked_fill(~torch.as_tensor(np.array(mask)), -torch.inf))
+
+    @torch.no_grad()
+    def sample(self, count, context):
+        prefixes, active = [[] for _ in range(count)], list(range(count))
+        while active:
+            actions = self.distribution([prefixes[i] for i in active], context).sample().tolist()
+            following = []
+            for i, action in zip(active, actions):
+                if action != EOS:
+                    prefixes[i].append(MATERIALS[action])
+                    following.append(i)
+            active = following
+        return prefixes
+
+    def trajectory_values(self, sequences, context):
+        logps = torch.zeros(len(sequences))
+        entropies = torch.zeros(len(sequences))
+        for step in range(max(map(len, sequences)) + 1):
+            indices = [i for i, s in enumerate(sequences) if len(s) >= step]
+            dist = self.distribution([sequences[i][:step] for i in indices], context)
+            actions = torch.tensor([MATERIALS.index(sequences[i][step]) if step < len(sequences[i]) else EOS for i in indices])
+            logps = logps.index_add(0, torch.tensor(indices), dist.log_prob(actions))
+            entropies = entropies.index_add(0, torch.tensor(indices), dist.entropy())
+        lengths = torch.tensor([len(s) + 1 for s in sequences])
+        return logps, entropies / lengths
+
+    def update(self, sequences, rewards, context, elites):
+        zero = torch.tensor(0.)
+        pg, entropy, imitation = zero, zero, zero
+        if sequences:
+            logps, entropies = self.trajectory_values(sequences, context)
+            pg = -(logps * (torch.tensor(rewards) - self.baseline)).mean()
+            entropy = entropies.mean()
+        if elites:
+            examples = [e["materials"] for e in elites]
+            logps, _ = self.trajectory_values(examples, context)
+            imitation = -(logps / torch.tensor([len(s) + 1 for s in examples])).mean()
+        loss = pg + .1 * imitation - .001 * entropy
+        if loss.requires_grad:
+            self.optimizer.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(self.parameters(), 1., error_if_nonfinite=True)
+            self.optimizer.step()
+        if rewards:
+            self.baseline = .9 * self.baseline + .1 * float(np.mean(rewards))
+        return {"policy_gradient": float(pg.detach()), "imitation": float(imitation.detach()),
+                "entropy": float(entropy.detach()), "baseline": self.baseline}

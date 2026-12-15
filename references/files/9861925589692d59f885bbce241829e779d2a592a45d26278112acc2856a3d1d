@@ -1,0 +1,56 @@
+"""OptoGPT's measured optical constants, retaining its interpolation convention."""
+from functools import lru_cache
+from pathlib import Path
+import numpy as np
+from scipy.interpolate import interp1d
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / "vendor/optogpt/optogpt/nk"
+MATERIALS = ("Al", "Ag", "Al2O3", "AlN", "Ge", "HfO2", "ITO", "MgF2", "MgO", "Si", "Si3N4", "SiO2", "Ta2O5", "TiN", "TiO2", "ZnO", "ZnS", "ZnSe")
+SUBSTRATE = "Glass_Substrate"
+WAVELENGTHS_NM = np.arange(400.0, 1101.0, 10.0)
+
+
+@lru_cache(maxsize=None)
+def table(material):
+    if material not in (*MATERIALS, SUBSTRATE):
+        raise ValueError(f"Unknown material: {material}")
+    data = np.genfromtxt(DATA / f"{material}.csv", delimiter=",", names=True)
+    finite = np.logical_and.reduce([np.isfinite(data[k]) for k in data.dtype.names])
+    data = data[finite]  # Matches the authors' dropna for these finite CSV tables.
+    if len(np.unique(data['wl'])) != len(data):
+        raise ValueError(f"Duplicate wavelengths in {material}")
+    return data
+
+
+def refractive_index(material, wavelengths_nm):
+    wavelengths_nm = np.asarray(wavelengths_nm, dtype=np.float64)
+    if wavelengths_nm.ndim != 1 or not wavelengths_nm.size or not np.isfinite(wavelengths_nm).all():
+        raise ValueError("Wavelengths must be a nonempty finite vector in nm")
+    if wavelengths_nm.min() < 400 or wavelengths_nm.max() > 1100:
+        raise ValueError("This prototype is restricted to the validated 400--1100 nm band")
+    data = table(material)
+    query = wavelengths_nm / 1000.0  # The CSV's wl column is in micrometres.
+    n = interp1d(data['wl'], data['n'], kind=3, bounds_error=True)(query)
+    k = interp1d(data['wl'], data['k'], kind=1, bounds_error=True)(query)
+    result = n + 1j * k
+    if not np.isfinite(result).all() or (n <= 0).any() or (k < 0).any():
+        raise ValueError(f"Invalid interpolated optical constants for {material}")
+    return result
+
+
+def audit_tables():
+    """Report provenance anomalies without silently editing the supplied tables."""
+    output = {}
+    for material in (*MATERIALS, SUBSTRATE):
+        data = table(material)
+        mismatch = np.flatnonzero(~np.isclose(data['nm'], data['wl'] * 1000, rtol=0, atol=1e-5))
+        output[material] = {
+            "rows": len(data), "nk_finite_on_working_grid": bool(np.isfinite(refractive_index(material, WAVELENGTHS_NM)).all()),
+            "negative_k_rows": int((data['k'] < 0).sum()),
+            "wavelength_column_discrepancy_count": len(mismatch),
+            "wavelength_column_discrepancy_examples": [
+                {"csv_line": int(i + 2), "nm": float(data['nm'][i]), "wl_um": float(data['wl'][i])}
+                for i in sorted(set(mismatch[:3].tolist() + mismatch[-1:].tolist()))],
+        }
+    return output

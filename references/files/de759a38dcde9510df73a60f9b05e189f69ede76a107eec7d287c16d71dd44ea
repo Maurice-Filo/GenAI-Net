@@ -1,0 +1,121 @@
+{
+  "source_commit": "cdedef9526bba02c58fa73181802dc7138fa3900",
+  "optical_constants": "n(lambda)+i*k(lambda)",
+  "wavelength_column": "wl (micrometres)",
+  "valid_wavelength_nm": [
+    400,
+    1100
+  ],
+  "substrate": "Glass_Substrate",
+  "eos_action": 18,
+  "materials": [
+    {
+      "id": 0,
+      "name": "Al",
+      "file": "vendor/optogpt/optogpt/nk/Al.csv",
+      "wavelength_column_ambiguity": false
+    },
+    {
+      "id": 1,
+      "name": "Ag",
+      "file": "vendor/optogpt/optogpt/nk/Ag.csv",
+      "wavelength_column_ambiguity": false
+    },
+    {
+      "id": 2,
+      "name": "Al2O3",
+      "file": "vendor/optogpt/optogpt/nk/Al2O3.csv",
+      "wavelength_column_ambiguity": false
+    },
+    {
+      "id": 3,
+      "name": "AlN",
+      "file": "vendor/optogpt/optogpt/nk/AlN.csv",
+      "wavelength_column_ambiguity": false
+    },
+    {
+      "id": 4,
+      "name": "Ge",
+      "file": "vendor/optogpt/optogpt/nk/Ge.csv",
+      "wavelength_column_ambiguity": false
+    },
+    {
+      "id": 5,
+      "name": "HfO2",
+      "file": "vendor/optogpt/optogpt/nk/HfO2.csv",
+      "wavelength_column_ambiguity": false
+    },
+    {
+      "id": 6,
+      "name": "ITO",
+      "file": "vendor/optogpt/optogpt/nk/ITO.csv",
+      "wavelength_column_ambiguity": false
+    },
+    {
+      "id": 7,
+      "name": "MgF2",
+      "file": "vendor/optogpt/optogpt/nk/MgF2.csv",
+      "wavelength_column_ambiguity": false
+    },
+    {
+      "id": 8,
+      "name": "MgO",
+      "file": "vendor/optogpt/optogpt/nk/MgO.csv",
+      "wavelength_column_ambiguity": false
+    },
+    {
+      "id": 9,
+      "name": "Si",
+      "file": "vendor/optogpt/optogpt/nk/Si.csv",
+      "wavelength_column_ambiguity": false
+    },
+    {
+      "id": 10,
+      "name": "Si3N4",
+      "file": "vendor/optogpt/optogpt/nk/Si3N4.csv",
+      "wavelength_column_ambiguity": false
+    },
+    {
+      "id": 11,
+      "name": "SiO2",
+      "file": "vendor/optogpt/optogpt/nk/SiO2.csv",
+      "wavelength_column_ambiguity": false
+    },
+    {
+      "id": 12,
+      "name": "Ta2O5",
+      "file": "vendor/optogpt/optogpt/nk/Ta2O5.csv",
+      "wavelength_column_ambiguity": false
+    },
+    {
+      "id": 13,
+      "name": "TiN",
+      "file": "vendor/optogpt/optogpt/nk/TiN.csv",
+      "wavelength_column_ambiguity": false
+    },
+    {
+      "id": 14,
+      "name": "TiO2",
+      "file": "vendor/optogpt/optogpt/nk/TiO2.csv",
+      "wavelength_column_ambiguity": true
+    },
+    {
+      "id": 15,
+      "name": "ZnO",
+      "file": "vendor/optogpt/optogpt/nk/ZnO.csv",
+      "wavelength_column_ambiguity": false
+    },
+    {
+      "id": 16,
+      "name": "ZnS",
+      "file": "vendor/optogpt/optogpt/nk/ZnS.csv",
+      "wavelength_column_ambiguity": false
+    },
+    {
+      "id": 17,
+      "name": "ZnSe",
+      "file": "vendor/optogpt/optogpt/nk/ZnSe.csv",
+      "wavelength_column_ambiguity": false
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+llm-deploy
+Paper profile: qwen-dflash
+The container uses /runtime-home for its private home directory.
+The included runtime is distributed under its original license.

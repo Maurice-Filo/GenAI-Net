@@ -1,0 +1,31 @@
+"""Lightweight worker entry: the controller's clock includes imports and setup."""
+import argparse
+import os
+import time
+
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--output',required=True)
+    parser.add_argument('--target',required=True)
+    parser.add_argument('--method',required=True)
+    parser.add_argument('--seed',type=int,required=True)
+    parser.add_argument('--core',type=int,required=True)
+    parser.add_argument('--started',type=float,required=True)
+    parser.add_argument('--live',action='store_true')
+    args=parser.parse_args()
+    os.sched_setaffinity(0,{args.core})
+    for key in ['OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','NUMEXPR_NUM_THREADS']:
+        os.environ[key]='1'
+    os.environ.pop('OPTO_SPEND_GUARD',None)
+    import torch
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
+    from .async_runner import run_search,run_optogpt
+    if args.method=='optogpt':
+        run_optogpt(args.output,args.target,args.seed,started=args.started)
+    else:
+        run_search(args.output,args.target,args.method,args.seed,started=args.started,live=args.live)
+
+
+if __name__=='__main__':main()

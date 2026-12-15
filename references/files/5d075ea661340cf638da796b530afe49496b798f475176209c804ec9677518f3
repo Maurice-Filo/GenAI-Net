@@ -1,0 +1,53 @@
+// Scientific isolation for the channel ablation; no shared Harness changes.
+import { realpathSync, existsSync, appendFileSync } from 'node:fs';
+import { resolve, relative, dirname, sep, isAbsolute } from 'node:path';
+
+export const name = 'optical-workspace-tools';
+export const inject = ['tools'];
+export const ALLOWED = ['read', 'write', 'edit', 'glob', 'grep'];
+
+export function permittedPath(root, requested) {
+  if (typeof requested !== 'string' || requested.includes('\0')) return false;
+  const absolute = resolve(root, requested);
+  let ancestor = absolute;
+  while (!existsSync(ancestor) && dirname(ancestor) !== ancestor) ancestor = dirname(ancestor);
+  const canonical = resolve(realpathSync(ancestor), relative(ancestor, absolute));
+  const rel = relative(realpathSync(root), canonical);
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel));
+}
+
+export function rejection(root, name, args) {
+  if (!ALLOWED.includes(name)) return 'Only native workspace file tools are enabled.';
+  const path = name === 'glob' || name === 'grep' ? (args?.path ?? '.') : args?.file_path;
+  if (!permittedPath(root, path)) return 'Access outside the current request workspace is disabled.';
+  if (name === 'write' || name === 'edit') {
+    const local = relative(realpathSync(root), resolve(root, path));
+    const parts = local.split(sep);
+    const protectedFiles = new Set(['harness.patch.yml', 'SYSTEM_PROMPT.md', 'TASK.md',
+      'OUTPUT_GUIDE.json', 'EVALUATOR_GUIDE.md', 'RUN_LIMITS.json', 'run_manifest.json',
+      'workspace-tool-access.jsonl', 'exploratory_evaluations.json']);
+    if (parts.some(part => part.startsWith('.')) ||
+        ['MATERIALS', 'CONTEXT', 'calls'].includes(parts[0]) ||
+        protectedFiles.has(parts[0]) || parts[0].startsWith('model-route-'))
+      return 'Task inputs, context snapshots and harness configuration are read-only.';
+  }
+  if (name === 'glob' && (isAbsolute(args.pattern ?? '') || (args.pattern ?? '').split(/[\\/]/).includes('..')))
+    return 'Glob patterns must stay inside the current request workspace.';
+  return null;
+}
+
+export function apply(ctx) {
+  const root = realpathSync(process.cwd());
+  ctx.on('agent/created', ({ agent }) => {
+    agent.ctx.tools.restrict({ allow: ALLOWED });
+  });
+  // The monotonic guard also protects against other plugins allowing a call.
+  ctx.tools.guard((exec) => {
+    const reason = rejection(root, exec.name, exec.arguments);
+    appendFileSync(resolve(root, 'workspace-tool-access.jsonl'), JSON.stringify({
+      time: new Date().toISOString(), name: exec.name,
+      path: exec.arguments?.file_path ?? exec.arguments?.path ?? '.', allowed: reason === null
+    }) + '\n');
+    return reason === null ? undefined : reason;
+  });
+}

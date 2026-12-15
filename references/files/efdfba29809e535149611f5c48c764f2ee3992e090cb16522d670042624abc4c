@@ -1,0 +1,51 @@
+"""Strict, member-wise validation; optical sequences are never sorted or clamped."""
+import math
+from .materials import MATERIALS
+
+
+def validate_candidate(candidate):
+    if not isinstance(candidate, dict) or set(candidate) != {"materials", "thickness_nm"}:
+        raise ValueError("Expected materials and thickness_nm only")
+    materials, thickness = candidate["materials"], candidate["thickness_nm"]
+    if not isinstance(materials, list) or not 1 <= len(materials) <= 20:
+        raise ValueError("Expected 1 to 20 coating layers")
+    if any(not isinstance(m, str) or m not in MATERIALS for m in materials):
+        raise ValueError("Unknown material")
+    if any(a == b for a, b in zip(materials, materials[1:])):
+        raise ValueError("Adjacent repeated materials")
+    if not isinstance(thickness, list) or len(thickness) != len(materials):
+        raise ValueError("One thickness is required per layer")
+    if any(type(d) not in (int, float) or not math.isfinite(d) or not 10 <= d <= 500 for d in thickness):
+        raise ValueError("Thicknesses must be finite numbers in [10, 500] nm")
+    return {"materials": list(materials), "thickness_nm": list(map(float, thickness))}
+
+
+def validate_payload(payload, maximum=10):
+    if not isinstance(payload, dict) or set(payload) != {"candidates"} or not isinstance(payload["candidates"], list):
+        raise ValueError("Expected one object containing a candidates array")
+    accepted, rejected, seen = [], [], set()
+    for i, candidate in enumerate(payload["candidates"]):
+        try:
+            if i >= maximum:
+                raise ValueError("Requested batch size exceeded")
+            candidate = validate_candidate(candidate)
+            key = (tuple(candidate["materials"]), tuple(candidate["thickness_nm"]))
+            if key in seen:
+                raise ValueError("Duplicate sequence-and-thickness candidate in batch")
+            seen.add(key)
+            accepted.append(candidate)
+        except ValueError as exc:
+            rejected.append({"candidate_index": i, "reason": str(exc)})
+    return accepted, rejected
+
+
+OUTPUT_GUIDE = {
+    "top_level": {"candidates": "array of up to 10 coating objects"},
+    "candidate_fields": {"materials": "ordered array of exact catalogue names",
+                         "thickness_nm": "equally long array of finite numbers, 10 through 500"},
+    "layer_count": [1, 20], "ordering": "incident air toward fixed glass substrate",
+    "adjacent_repetition": False, "nonadjacent_repetition": True,
+    "unencodable_member": "Omit it; report its original zero-based index and reason in WRITER_ISSUES.json.",
+    "issues_format": {"issues": [{"candidate_index": 0, "reason": "Reason faithful encoding failed"}]},
+    "host_policy": "Validate each member independently; never sort, clamp, or invent replacements.",
+}

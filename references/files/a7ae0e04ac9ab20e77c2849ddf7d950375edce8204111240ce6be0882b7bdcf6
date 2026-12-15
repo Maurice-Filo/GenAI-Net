@@ -1,0 +1,99 @@
+"""Differentiable optics with the geometry used in OptoGPT's released notebook.
+
+Air -> coherent coating -> 500 um incoherent glass -> air. All public lengths
+are nm; the optional TMM-Fast call uses SI lengths. The stable backend uses
+decaying-wave scattering recursion. No optical constants are fitted.
+"""
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import sys
+import numpy as np
+import torch
+from .materials import MATERIALS, SUBSTRATE, WAVELENGTHS_NM, refractive_index
+from .scattering import coating_on_glass
+
+ROOT = Path(__file__).resolve().parent
+os.environ.setdefault("MPLCONFIGDIR", str(ROOT / ".mplconfig"))
+for _path in [ROOT / "vendor", ROOT / "vendor/tmm_fast_source"]:
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
+import tmm
+import tmm_fast
+
+
+@dataclass
+class Spectrum:
+    R: torch.Tensor
+    T: torch.Tensor
+
+    @property
+    def A(self):
+        return 1.0 - self.R - self.T
+
+    def vector(self):
+        """OptoGPT-compatible R then T layout, per incidence angle."""
+        return torch.cat([self.R, self.T], dim=-1)
+
+
+class Simulator:
+    def __init__(self, wavelengths_nm=WAVELENGTHS_NM, angles_deg=(0.0,), substrate_nm=500000.0, backend="stable"):
+        if backend not in ('stable', 'tmm_fast'):
+            raise ValueError("Backend must be stable or tmm_fast")
+        self.backend = backend
+        self.wavelengths_nm = np.asarray(wavelengths_nm, dtype=np.float64)
+        self.angles_deg = np.asarray(angles_deg, dtype=np.float64)
+        if self.angles_deg.ndim != 1 or not len(self.angles_deg) or not np.isfinite(self.angles_deg).all() or np.any((self.angles_deg < 0) | (self.angles_deg >= 90)):
+            raise ValueError("Incidence angles must be a nonempty vector in [0, 90) degrees")
+        if not np.isfinite(substrate_nm) or substrate_nm <= 0:
+            raise ValueError("Substrate thickness must be positive and finite")
+        self.substrate_nm = float(substrate_nm)
+        self.indices = {m: refractive_index(m, self.wavelengths_nm) for m in (*MATERIALS, SUBSTRATE)}
+
+    def _arrays(self, materials, thickness_nm):
+        if any(m not in MATERIALS for m in materials):
+            raise ValueError("Coating materials must belong to the 18-material catalogue")
+        if torch.is_tensor(thickness_nm):
+            d = thickness_nm.to(dtype=torch.float64)
+        else:
+            d = torch.as_tensor(thickness_nm, dtype=torch.float64)
+        if d.ndim != 1 or len(d) != len(materials) or not torch.isfinite(d).all() or (d < 0).any():
+            raise ValueError("Provide one finite, nonnegative thickness per layer")
+        air = np.ones(len(self.wavelengths_nm))
+        N = np.stack([air, *[self.indices[m] for m in materials], self.indices[SUBSTRATE], air])
+        return N, d
+
+    def evaluate(self, materials, thickness_nm, polarization="s"):
+        if polarization == "unpolarized":
+            s, p = (self.evaluate(materials, thickness_nm, pol) for pol in ("s", "p"))
+            return Spectrum((s.R + p.R) / 2, (s.T + p.T) / 2)
+        if polarization not in ("s", "p"):
+            raise ValueError("Polarization must be s, p or unpolarized")
+        N, d = self._arrays(materials, thickness_nm)
+        n = torch.as_tensor(N[None], dtype=torch.complex128, device=d.device)
+        angles = torch.as_tensor(np.deg2rad(self.angles_deg), dtype=torch.float64, device=d.device)
+        if self.backend == 'stable':
+            waves = torch.as_tensor(self.wavelengths_nm, dtype=torch.float64, device=d.device)
+            R, T = coating_on_glass(n[0], d, angles, waves, polarization)
+            return Spectrum(R, T)
+        D = torch.cat([d.new_tensor([float('inf')]), d, d.new_tensor([self.substrate_nm, float('inf')])])[None] * 1e-9
+        waves = torch.as_tensor(self.wavelengths_nm * 1e-9, dtype=torch.float64, device=d.device)
+        coherent = [list(range(1, len(materials) + 1))] if materials else []
+        out = tmm_fast.inc_tmm(polarization, n, D, coherent, angles, waves)
+        return Spectrum(out['R'][0], out['T'][0])
+
+    def reference(self, materials, thickness_nm, polarization="s"):
+        """Independent NumPy calculation using the upstream Byrnes reference."""
+        if polarization == "unpolarized":
+            s, p = (self.reference(materials, thickness_nm, pol) for pol in ("s", "p"))
+            return Spectrum((s.R + p.R) / 2, (s.T + p.T) / 2)
+        if polarization not in ("s", "p"):
+            raise ValueError("Polarization must be s, p or unpolarized")
+        N, d = self._arrays(materials, thickness_nm)
+        D = np.r_[np.inf, d.detach().cpu().numpy(), self.substrate_nm, np.inf]
+        c = ['i'] + ['c'] * len(materials) + ['i', 'i']
+        R, T = [], []
+        for angle in np.deg2rad(self.angles_deg):
+            values = [tmm.inc_tmm(polarization, N[:, i], D, c, angle, w) for i, w in enumerate(self.wavelengths_nm)]
+            R.append([v['R'] for v in values]); T.append([v['T'] for v in values])
+        return Spectrum(torch.tensor(R, dtype=torch.float64), torch.tensor(T, dtype=torch.float64))

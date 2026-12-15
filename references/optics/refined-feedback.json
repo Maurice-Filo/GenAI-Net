@@ -1,0 +1,651 @@
+{
+  "source": {
+    "Opto/__init__.py": "0f38873929273eba91fbed710745f67e3729d354cbdfa5c31066e42f029fa61c",
+    "Opto/ablation.py": "6df334d4221e528450ef7c1c84c9c3b5c9511fc98f426689198a987df1f5a504",
+    "Opto/async_runner.py": "a698fcd42c7f1abc36d5734ec3a229f636572c0d7161c49ce595b7ec0d2416dc",
+    "Opto/async_worker.py": "dc42cd37573dae1ca393d37ca12ceae37356bf1714345e0f2ad3097914e7380b",
+    "Opto/benchmark.py": "f5fb6530a7d159206ab93f8146dd65a387e96def7e44325a94f5511e82f057ae",
+    "Opto/contracts.py": "efdfba29809e535149611f5c48c764f2ee3992e090cb16522d670042624abc4c",
+    "Opto/design.py": "aafce7e9158408001490cb12aaa5f42b5aaa64fd1441010b7d302a641ce183f4",
+    "Opto/harness.py": "a723fc54b127f93c3a9b1b4791c67de8aa17a28e0b9086f41abe1883ab95bde6",
+    "Opto/material_catalog.json": "de759a38dcde9510df73a60f9b05e189f69ede76a107eec7d287c16d71dd44ea",
+    "Opto/materials.py": "9861925589692d59f885bbce241829e779d2a592a45d26278112acc2856a3d1d",
+    "Opto/optogpt_baseline.py": "a8b95fd61cd213f8aaf16ebbf85b337b8c7f09501a615f6187b62ed34f6e670e",
+    "Opto/prompts.py": "e0d9d81fcdd88b4796a9ca2a6e2b96124a4ddc16b133310bbca777c5f10aac66",
+    "Opto/scattering.py": "ac50808f9d6ec37173c528544bb9d7484b7bb7b9a565ed994764aab695cbfcc2",
+    "Opto/search.py": "0d1df19afa8d3c9fd1402ee77d6994463bc2a15bb2a44e2e42eb5824f4cbd3bb",
+    "Opto/simulator.py": "a7ae0e04ac9ab20e77c2849ddf7d950375edce8204111240ce6be0882b7bdcf6",
+    "Opto/spend_guard.py": "42cf7feb65b6ff8c69621cb6dbf46c36364455e3464a9ae1a8605d9278d697d4",
+    "Opto/usage.py": "1f9d1b2e571cc9bf09bd98d7cd233a3c9db17cc00bf59dc976333a442cfaef8c",
+    "Opto/vendor/manifest.json": "b58b6e2f904feb817435087a8fdc4fe5c4c4061bc17b20531ba8963185bc5ba1",
+    "Opto/vendor/optogpt/README.md": "aab24253fe52c5f1860c5dfcdcc5d40b7b3c47795a971593ba97cea3a7761e18",
+    "Opto/vendor/optogpt/optogpt/README.md": "7167e2ab171df41c409c6c122243fc511a356e614f65ff59d275715c11658880",
+    "Opto/vendor/optogpt/optogpt/core/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "Opto/vendor/optogpt/optogpt/core/datasets/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "Opto/vendor/optogpt/optogpt/core/datasets/datasets.py": "3a90860958c9525f2d933c8efe5360d945a381a66991004c1118f7af4b7cf0b7",
+    "Opto/vendor/optogpt/optogpt/core/datasets/sim.py": "9885522d02cecc8bbef3dd22957c01f06f03950a7ee76d846489b89bfe5ebfeb",
+    "Opto/vendor/optogpt/optogpt/core/models/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "Opto/vendor/optogpt/optogpt/core/models/transformer.py": "c2155cfb19c8f69972d96682b75b7ab6a0da0eacf57c79c36411bec7b503343b",
+    "Opto/vendor/optogpt/optogpt/core/trains/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "Opto/vendor/optogpt/optogpt/core/trains/train.py": "3c104925cf983cdc4c6f8c952067a1fbbf59e02fc608e04ac571b01fb50f5367",
+    "Opto/vendor/optogpt/optogpt/nk/Ag.csv": "84f679a12e3e0d8e4690569f46f83ce734e91a21377d663cdd443a7d49167f66",
+    "Opto/vendor/optogpt/optogpt/nk/Al.csv": "18541bdaad1b00123d873b32f9a88167bbdfc22d25786b341a053e7dc5bcb7ff",
+    "Opto/vendor/optogpt/optogpt/nk/Al2O3.csv": "84601b6a0447d7c005fe9c5f14390718e045eba6a2b7ffb364dd7de86a7a863f",
+    "Opto/vendor/optogpt/optogpt/nk/AlN.csv": "3495ed939d8ea023bc3045e59507f7015cb9a1bae5471813531a3111f1007338",
+    "Opto/vendor/optogpt/optogpt/nk/Ge.csv": "9213e1628e0e16a85bc5b3ce750fb80b23ffe7da02cefda04c49811095ed504a",
+    "Opto/vendor/optogpt/optogpt/nk/Glass_Substrate.csv": "13298d6ad3214138a4212e9f8c4a80fc695650d5bc65af58f4105845f25e9a04",
+    "Opto/vendor/optogpt/optogpt/nk/HfO2.csv": "da016570d4924b726132126562b726a1a47df0770049249bcbcbbbd3116d2a6d",
+    "Opto/vendor/optogpt/optogpt/nk/ITO.csv": "374797ce42fd93244e84c706ca1367eadf1b8baf5dfbda3e4c7975ac63b82e44",
+    "Opto/vendor/optogpt/optogpt/nk/MgF2.csv": "335b3bee8d255eec7fb94e7d96a675d84dfdf3684cb61bf766c0058ecb19a009",
+    "Opto/vendor/optogpt/optogpt/nk/MgO.csv": "4ac8db8a289e0ff75416d3c425e8a4197042dbdbc181080914c2c7fb2980f7f2",
+    "Opto/vendor/optogpt/optogpt/nk/Si.csv": "d4dacf64d160bad81e2ee8fd527c7a2c2e000aaae6e989da5af141ef817b4169",
+    "Opto/vendor/optogpt/optogpt/nk/Si3N4.csv": "dd79e8e5976db29d4a9880f0114399b83405e83b5706a1266c85404c6533e55f",
+    "Opto/vendor/optogpt/optogpt/nk/SiO2.csv": "ddc2efadefd61394d636105140ee0aca43883ded79a1b80b5e08cad50eaee2be",
+    "Opto/vendor/optogpt/optogpt/nk/SiO2_Substrate.csv": "13298d6ad3214138a4212e9f8c4a80fc695650d5bc65af58f4105845f25e9a04",
+    "Opto/vendor/optogpt/optogpt/nk/Ta2O5.csv": "f76a3dd9ad7674c2bc8ac589aec2a64e54ae7d69896ab570f7ba3cdbee675fde",
+    "Opto/vendor/optogpt/optogpt/nk/TiN.csv": "067813b2d473b1209f0769f2a58037ee9a4adaecbb09aceb3827b067e911674b",
+    "Opto/vendor/optogpt/optogpt/nk/TiO2.csv": "641cb83aea369caf130965f75649a45d2df6b51d386ddcc9448df36137d90d39",
+    "Opto/vendor/optogpt/optogpt/nk/ZnO.csv": "beff3f8fa34745d8681bff8bb497e688f109bb5acb64d34f7fc88a8a2bd1f931",
+    "Opto/vendor/optogpt/optogpt/nk/ZnS.csv": "507ace59a23beb286067b583ce3681dfa64a6e2db6b845ce975061f057bf477c",
+    "Opto/vendor/optogpt/optogpt/nk/ZnSe.csv": "a6a75978452a531a5ed8d433c23a51f522042633d44dd8e1724c89b9c1b1d646",
+    "Opto/vendor/optogpt_inference_manifest.json": "63e642ec4989eab79f387bf6e63fd78aec90a1ba5a01cb03752c20fad14adbdb",
+    "Opto/vendor/tmm/LICENSE.txt": "d0446f2bf4cfba6dcb4c5428e02e4181d55b72efb6abd141a889a992601c29e5",
+    "Opto/vendor/tmm/README.rst": "9fe8f95ccfddcbe6a55c4adaa46c7780325ce6cff266dc983f0638887d988686",
+    "Opto/vendor/tmm/__init__.py": "6b9ccea4dcd23cd6b5811bde3ec5796ecae5b9640fdb54b89deb18f9e2ebd7a4",
+    "Opto/vendor/tmm/pyproject.toml": "9486e67aa1b76a8291e9044279f9c5bb3bf21d38279884f8ea3f19a15abf2ac7",
+    "Opto/vendor/tmm/tests.py": "d37c6580656d5094c12e84baf7af1d310732b250eeb7fa9430aa73d421c32940",
+    "Opto/vendor/tmm/tmm_core.py": "0b6831a436bc2be5f1c035d3aa79a88dcc4c7e000dd32e095f968a51afb35628",
+    "Opto/vendor/tmm_fast_source/README.md": "2ad7d50e104ddfe4293fdefcc0ff20509a322b1f634659c3b31b5c895140e7ff",
+    "Opto/vendor/tmm_fast_source/pyproject.toml": "62c663b3f522b9c92dd8ab5b7d6861839d9004e5ade7f705a8ca0891621f6d59",
+    "Opto/vendor/tmm_fast_source/tests/test_coherent.py": "e3ba90a2721d24aefde7dc05d01cfc96e058a16fc9fa332b11cbd8a65530624d",
+    "Opto/vendor/tmm_fast_source/tests/test_gradients.py": "97e5c719b5e292d77f9e409a487a1019d271d08d35878355642c3472254501b1",
+    "Opto/vendor/tmm_fast_source/tmm_fast/__init__.py": "32aad16fd08ac2bd3776a70d7060cf751f7e49af75f644665eb22f07057419f8",
+    "Opto/vendor/tmm_fast_source/tmm_fast/materials/__init__.py": "11cca338b20249abd3289659bcf84c7a75ffbbcee5b04c37ff02a7dfab269467",
+    "Opto/vendor/tmm_fast_source/tmm_fast/materials/nAu.txt": "28b37f56a58cfc28f26cb8bffa305988516373c5d24f27cff115852db498685b",
+    "Opto/vendor/tmm_fast_source/tmm_fast/materials/nNb2O5.txt": "bfaf72fef6109b9f342c9a56be8a0c6facd4c6c933e36122b0991b2346e47bb7",
+    "Opto/vendor/tmm_fast_source/tmm_fast/materials/nSiO2.txt": "4b3610081f35026f8821045eb3d43d35e9d2ec192db30da2e0027b0e2ecc7ca1",
+    "Opto/vendor/tmm_fast_source/tmm_fast/plotting_helper.py": "573a91402523442c5a970e13ff6485feff2bb91c29cb29c274561466ecb396d7",
+    "Opto/vendor/tmm_fast_source/tmm_fast/vectorized_incoherent_tmm.py": "e3b87976b0aed94e62392ce1f32a9a696519f387b1591e1814b6e4435c5c9863",
+    "Opto/vendor/tmm_fast_source/tmm_fast/vectorized_tmm_dispersive_multistack.py": "81792a0d55467143271b30cfbe9ca57fe3bddfdaef668465727b4b15c8de2fa8",
+    "Opto/walltime_benchmark.py": "83513b90c0b9c17749f7825ff3f0c991706d032cd928825843d36beb580775a4",
+    "Opto/workspace_tools.mjs": "5d075ea661340cf638da796b530afe49496b798f475176209c804ec9677518f3",
+    "RL4CRN/llm/__init__.py": "78f52eddc42144db58a502a921d8c88a29c2d248b217855e53780a62e3030c29",
+    "RL4CRN/llm/benchmark_prompts.py": "2a6f20719c76e7640de0cce876247a4e8b6745a1075eb04fe8bdddb34ec40f42",
+    "RL4CRN/llm/candidate_evaluator.py": "cd63dee22d8bb00d80884c73e18eae2325d0bb304325ca2ff9757fdc45af95c2",
+    "RL4CRN/llm/debate.py": "2d4516400f9ad7310c93655fb7c848598a8e9233c0fe3b0e07bfea3a46449739",
+    "RL4CRN/llm/deepseek_direct.py": "845273cc91217aef75233c4fded800cbb8587d7c9ac0bed2b6e4bf17d39cc5c4",
+    "RL4CRN/llm/generator.py": "0256df2f6e09356e26523e5b64cc4af4e4f6ef45fe96a59596fff6b19229946a",
+    "RL4CRN/llm/graphs.py": "bbc40207960d983ba9d3ac55bebdc3fb43eaed07c711c1031e167b47c16e064b",
+    "RL4CRN/llm/harness_client.py": "48ae645c188a9b87eac43d5120023ba82155c23c0e266cfc80a52c46cfd5d6d3",
+    "RL4CRN/llm/harness_runner.py": "3ed2429c472c649267b8f4f53976fbae0ae3b7a56ecf3b371575b055a124f3a6",
+    "RL4CRN/llm/memory.py": "a7930d8f309144a98f95bd95ef09b2e2378c4cbaee330a5f944f7d965eb9acc8",
+    "RL4CRN/llm/prompts.py": "6629699739d2f08a458967df055c069a595c6c9bf3b54a2893531edc777b0a57",
+    "RL4CRN/llm/schemas.py": "870c4c7274abd158a10ced73dae1b6db4533570f95f9f044d756331595b50d6c",
+    "RL4CRN/llm/sil_bridge.py": "e326e9efcd88e8da9dacc7ef7f03d4999bab2ea6452fff4fefc7f836223b3901",
+    "RL4CRN/llm/vertex_client.py": "88b5bb4ef15853eb804c6e5ceff88ebb1f70a0e2bc9d1a4cb7ef98519206cb43",
+    "RL4CRN/llm/workspace_loss_protocol.py": "5de40c74319d0448668989a17ebc30eec1d62c619a45550e78b93506ee14587d",
+    "RL4CRN/llm/workspace_tools.py": "01fd0c3cc6297ec7e99a9ab0f3704bedb7e6ebd032a8a5d96e9b81fe9d4ae2fe",
+    "tools/dsh_bwrap_resolved_tmp.sh": "6c1c6e1785367357198c2cffc96bac76f29ab4ca1034c6b87d1cec60e5a6f807",
+    "tools/dsh_headless_continuing_runner.mjs": "4f4c7b6d426ced9273c5f8918e9dcdba7a9ad0f4d80931a43c96478e5e6265bb",
+    "tools/install_harness.sh": "70abdc6431cf5649255365c536fce1c1af1a33561d53e9f2e3fc500a61ffc9a9"
+  },
+  "protocol": {
+    "schema": "opto-full-duplex-refined-feedback-v1",
+    "status": "prepared",
+    "created_date": "2026-11-18",
+    "display_timezone": "Europe/Zurich",
+    "autostart": false,
+    "targets": [
+      {
+        "name": "dielectric_6",
+        "kind": "hidden",
+        "target_sha256": "f13ab1299fcf71ebf9d0438e0a2d20c3370c27d5c289fb01ac68ef2b0536389f",
+        "path": "records/optics/full-sga-feedback-20261118/targets/dielectric_6"
+      },
+      {
+        "name": "dielectric_12",
+        "kind": "hidden",
+        "target_sha256": "f600ffc69c4e2afddc746604336f8cf8e7d72327f3bfef05feb190adefee1aaf",
+        "path": "records/optics/full-sga-feedback-20261118/targets/dielectric_12"
+      },
+      {
+        "name": "metal_dielectric_8",
+        "kind": "hidden",
+        "target_sha256": "b1403c613320a209872b899760737903e508b6154fd282bd3c21337c3cb2fd0a",
+        "path": "records/optics/full-sga-feedback-20261118/targets/metal_dielectric_8"
+      },
+      {
+        "name": "notch_550",
+        "kind": "notch",
+        "target_sha256": "18de97a7bbb73dc08f827e7ff8014b42eb6b736b273f4f7f2d71c2ed2799b8df",
+        "path": "records/optics/full-sga-feedback-20261118/targets/notch_550"
+      },
+      {
+        "name": "two_band",
+        "kind": "two_band",
+        "target_sha256": "45c10754e3f7bdc94c3916194483fe364e945f41baf0c77231b2568baeee3da4",
+        "path": "records/optics/full-sga-feedback-20261118/targets/two_band"
+      },
+      {
+        "name": "broadband_absorber",
+        "kind": "absorber",
+        "target_sha256": "46963bc7a3f52689c1e86315dbbcf38ec4e3c68970d0a498a356fa172c26f057",
+        "path": "records/optics/full-sga-feedback-20261118/targets/broadband_absorber"
+      }
+    ],
+    "target_source": "Reuse exact target arrays from the reference campaign. Hidden generating structures remain private.",
+    "seeds": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+    ],
+    "initialization": "Fresh policy, archive and random streams per run; no continuation of the 50k runs.",
+    "total_runs": 60,
+    "search_budget": {
+      "charged_spectrum_ceiling": 1000000,
+      "epoch_limit": null,
+      "charge": "Every attempted full R/T spectrum, including refinement iterates, direct LLM scores and probes; no evaluation cache.",
+      "reserve_per_pending_insertion_round": 4053,
+      "reserve_per_pending_noninsertion_round": 13,
+      "reservation_derivation": "10 direct scores + 3 probes +, for insertion-enabled settings, 10 complete 4*(100+1)-evaluation refinement jobs.",
+      "reservation_release": "Release unused capacity for missing or rejected candidates after the round is processed.",
+      "terminal": "Stop new requests when insufficient unreserved budget remains; drain pending work within reservations; spend any remaining capacity on complete numerical refinement jobs without launching more requests. Report unused allowance."
+    },
+    "numerical_search": {
+      "epoch_definition": "One cohort of up to eight numerical structure proposals and its associated policy update.",
+      "cohort_size": 8,
+      "mixture": {
+        "rl": 4,
+        "ga": 2,
+        "random": 2
+      },
+      "archive_capacity": 2000,
+      "descriptor": [
+        "layer_count",
+        "distinct_material_count"
+      ],
+      "policy": "Position-specific one-hot material/PAD input; MLP encoder/head, three 256-wide layers, 1024 latent features; four-coordinate zero-initialized search-context projection",
+      "policy_length_prior": "Uniform 1..20 layers before learned logits; EOS included in trajectory probability",
+      "policy_optimizer": {
+        "name": "Adam",
+        "lr": 0.0001,
+        "imitation_weight": 0.1,
+        "entropy_weight": 0.001
+      },
+      "policy_gradient_clip_norm": 1.0,
+      "reward_baseline_decay": 0.9,
+      "search_state_conditioning": true,
+      "reward": "Regional gain in exp(-loss/0.05) + 0.1*exp(-loss/0.05)/sqrt(1+previous regional visits)",
+      "parent_selection": "Region weight (1+committed visits)^(-1/2), uniform parent within region",
+      "mutation": "Uniform over all valid single material replacements, insertions, and deletions; initial numerical thicknesses reset to 100 nm",
+      "imitation_pool_limit": 30,
+      "imitation_minibatch_limit": 16,
+      "rng_separation": "Separate numerical and LLM-refinement random streams, as in the reference implementation."
+    },
+    "refinement": {
+      "optimizer": "projected AdaGrad",
+      "starts": 4,
+      "updates_per_start": 100,
+      "learning_rate": 0.1,
+      "normalized_parameter": "thickness_nm / 100",
+      "bounds_nm": [
+        10,
+        500
+      ],
+      "numerical_first_start_nm": 100,
+      "llm_and_optogpt_first_start": "Supplied thickness vector",
+      "other_starts": "Three independent log-uniform vectors over [10,500] nm.",
+      "evaluations_per_complete_job": 404,
+      "full_duplex_admission": "Score and admit valid supplied designs when the round is merged; apply complete four-start refinement to insertion-enabled proposals, with all evaluations charged.",
+      "own_feedback": "The best refined outcome is available in own history at the next request, regardless of hall-of-fame selection. No extra refinements or simulations."
+    },
+    "communication": {
+      "mode": "asynchronous",
+      "initial_request_epoch": 0,
+      "eligible_epoch_stride": 5,
+      "max_outstanding_rounds_per_run": 1,
+      "max_rounds": null,
+      "numeric_work_during_requests": true,
+      "collect_results": "Poll at every cohort boundary; merge ready batches before generating the next numerical cohort.",
+      "busy_at_eligible_epoch": "Skip that launch opportunity; do not queue overlapping rounds.",
+      "return_snapshot": "Immutable archive and search-state snapshot at request launch; initial request withholds search-derived context.",
+      "own_llm_history": "Same as the SGA-like reference: own exploratory scores and one best refined outcome per valid returned proposal. Supplied-thickness scores remain saved for analysis. Both numerical communication channels remain enabled.",
+      "provider": "deepseek-official",
+      "model_called": "deepseek-v4-flash",
+      "record_model_binding": true,
+      "candidates_per_round": 10,
+      "exploratory_candidates_per_round": 3,
+      "stages": [
+        "Decider",
+        "Writer"
+      ],
+      "timeout_seconds_per_stage": 900,
+      "automatic_writer_retries": 0,
+      "workspace_tool_call_limit_per_stage": 24,
+      "prompts": "Preserve existing scientific prompts and material/target specifications; no arm labels supplied to the model.",
+      "channels": {
+        "full": {
+          "insertion": true,
+          "return": true,
+          "own_refined_feedback": true
+        }
+      },
+      "evaluation_ownership": "One local evaluation owner services numerical/refinement work and queued LLM probes. The background LLM thread never mutates the shared evaluator, budget or archive.",
+      "credential_home": ".config/genainet-dsh",
+      "harness_storage": "Campaign-local profiles, sessions and caches. Existing credentials are referenced without copying; provider request locks remain shared.",
+      "session_isolation": "Fresh UUID session for every Decider/Writer invocation; no cross-request resume or fork. Native file tools confined to current request workspace; no shell/web/subagents. Disable parent/user instruction and skill autoload. Reused profiles contain configuration, not conversation histories.",
+      "probe_accounting": "Per round record probe attempts, successful probes and charged spectrum evaluations; include all charged probes in shared evaluation allowance and source ledger.",
+      "immutable_inputs": "Native write/edit tools cannot modify task inputs, context, harness configuration or hidden configuration paths."
+    },
+    "physics": {
+      "backend": "Validated differentiable stable scattering recursion; float64 / complex128.",
+      "independent_validation": "Upstream NumPy tmm reference on final reported designs; record discrepancies as flags, without loss-based selection.",
+      "geometry": "Air / coherent coating / 500 micrometre incoherent glass / air",
+      "wavelengths_nm": {
+        "start": 400,
+        "stop": 1100,
+        "step": 10,
+        "count": 71
+      },
+      "angles_deg": [
+        0.0
+      ],
+      "polarization": "s",
+      "loss": "Mean absolute error over 71 R and 71 T values.",
+      "materials": "Same 18-material catalogue and optical-constant convention as validated OptoGPT comparison.",
+      "layer_count": [
+        1,
+        20
+      ],
+      "eos_action": true,
+      "adjacent_repeated_materials": false,
+      "nonadjacent_repeated_materials": true,
+      "source_integrity": "Record hashes for targets, material data, prompts, checkpoint, simulator and final executable source snapshot.",
+      "parameter_serialization": "Preserve float64 thicknesses when logging candidates and winners."
+    },
+    "resources_and_timing": {
+      "proposed_concurrent_worker_slots": 32,
+      "physical_cores_per_slot": 1,
+      "compute_threads_per_run": 1,
+      "cpu_interop_threads": 1,
+      "local_gpu": false,
+      "affinity": "Distinct physical cores, including all child processes; do not allocate their SMT siblings to another campaign job.",
+      "global_llm_stage_slots": 32,
+      "before_production": "Validate throughput and provider latency at intended concurrency; freeze the final concurrency before production.",
+      "timer_start": "Worker launch, before imports, model/policy loading and simulator setup; scheduler queue time excluded.",
+      "timer_stop": "Final eligible evaluated result after pending work is drained; post-run reference checks and plotting excluded.",
+      "time_accounting": [
+        "online_elapsed",
+        "local_cpu_including_children",
+        "llm_round_turnaround",
+        "llm_queue_wait",
+        "terminal_drain",
+        "initialization",
+        "model_generation",
+        "simulation_and_refinement",
+        "logging"
+      ],
+      "remote_resources": "Report provider, model binding, token use and API cost separately; do not describe this as equal total hardware compute.",
+      "storage": "records/optics/full-sga-feedback-20261118",
+      "throughput_check": "Fixed 20-layer workload: 179.48 spectra/s on one slot; mean 154.60 per slot with 32 slots (86.1%). No provider calls in this check.",
+      "support_tasks": "Controller, telemetry and plotting pinned to spare physical cores outside the 32 measured worker cores.",
+      "historical_comparisons": "SGA and original Full duplex were run on earlier dates. Evaluation-matched comparisons are primary; elapsed-time plots are descriptive and do not establish contemporaneous matched-time or equal API-turn comparisons."
+    },
+    "analysis": {
+      "primary": "New Full duplex versus completed SGA-like reference at a common evaluation allowance per target.",
+      "primary_family": "Six two-sided exact paired Wilcoxon sign-permutation tests, Pratt zeros, Holm-6.",
+      "secondary": "New versus original Full duplex; six separate Holm-corrected exploratory contrasts.",
+      "tie_tolerances": {
+        "rtol": 1e-09,
+        "atol": 1e-12
+      },
+      "test_assumption": "Paired loss differences are sign-exchangeable under the null.",
+      "aggregation": "Median best MAE and empirical IQR across ten seeds; infer only after all 60 new runs complete and pass accounting, isolation and simulator checks. Record request failures without selecting or replacing runs.",
+      "diversity": "Per-run distinct ordered material sequences, ignoring thickness variants, at best saved MAE; counts versus threshold at the common allowance.",
+      "llm_resources": "Report rounds, probes, tokens and costs. Identical cadence does not guarantee identical API-turn counts.",
+      "historical": "Keep historical channel-ablation families and manuscript figures unchanged."
+    },
+    "spending": {
+      "campaign_cap": null,
+      "stop_threshold": null,
+      "monitoring_only": true,
+      "stop_on_monitoring_failure": false,
+      "estimate_usd_off_peak": [
+        50,
+        60
+      ],
+      "estimate_usd_peak": [
+        85,
+        100
+      ],
+      "basis": "Historical 60-run token totals cost $35.69 (Full duplex) / $36.63 (SGA) at current off-peak prices; estimates include variation.",
+      "pricing_url": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "pricing_checked_date": "2026-11-18",
+      "note": "No spending ceiling or spending-based interruption; user arranging top-up before launch."
+    },
+    "created_at_utc": "2026-11-18T08:11:12.450247+00:00",
+    "pilot": false,
+    "reference_kind": "full_duplex_refined_feedback",
+    "sga_reference_campaign": "records/storage-B/search-exploration/opto-sga-refined-feedback-20261116",
+    "jobs": [
+      {
+        "target": "two_band",
+        "seed": 0,
+        "method": "full"
+      },
+      {
+        "target": "notch_550",
+        "seed": 0,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_6",
+        "seed": 0,
+        "method": "full"
+      },
+      {
+        "target": "metal_dielectric_8",
+        "seed": 0,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_12",
+        "seed": 0,
+        "method": "full"
+      },
+      {
+        "target": "broadband_absorber",
+        "seed": 0,
+        "method": "full"
+      },
+      {
+        "target": "broadband_absorber",
+        "seed": 1,
+        "method": "full"
+      },
+      {
+        "target": "metal_dielectric_8",
+        "seed": 1,
+        "method": "full"
+      },
+      {
+        "target": "two_band",
+        "seed": 1,
+        "method": "full"
+      },
+      {
+        "target": "notch_550",
+        "seed": 1,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_12",
+        "seed": 1,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_6",
+        "seed": 1,
+        "method": "full"
+      },
+      {
+        "target": "two_band",
+        "seed": 2,
+        "method": "full"
+      },
+      {
+        "target": "metal_dielectric_8",
+        "seed": 2,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_6",
+        "seed": 2,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_12",
+        "seed": 2,
+        "method": "full"
+      },
+      {
+        "target": "notch_550",
+        "seed": 2,
+        "method": "full"
+      },
+      {
+        "target": "broadband_absorber",
+        "seed": 2,
+        "method": "full"
+      },
+      {
+        "target": "metal_dielectric_8",
+        "seed": 3,
+        "method": "full"
+      },
+      {
+        "target": "notch_550",
+        "seed": 3,
+        "method": "full"
+      },
+      {
+        "target": "broadband_absorber",
+        "seed": 3,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_6",
+        "seed": 3,
+        "method": "full"
+      },
+      {
+        "target": "two_band",
+        "seed": 3,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_12",
+        "seed": 3,
+        "method": "full"
+      },
+      {
+        "target": "broadband_absorber",
+        "seed": 4,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_6",
+        "seed": 4,
+        "method": "full"
+      },
+      {
+        "target": "notch_550",
+        "seed": 4,
+        "method": "full"
+      },
+      {
+        "target": "two_band",
+        "seed": 4,
+        "method": "full"
+      },
+      {
+        "target": "metal_dielectric_8",
+        "seed": 4,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_12",
+        "seed": 4,
+        "method": "full"
+      },
+      {
+        "target": "metal_dielectric_8",
+        "seed": 5,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_6",
+        "seed": 5,
+        "method": "full"
+      },
+      {
+        "target": "notch_550",
+        "seed": 5,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_12",
+        "seed": 5,
+        "method": "full"
+      },
+      {
+        "target": "broadband_absorber",
+        "seed": 5,
+        "method": "full"
+      },
+      {
+        "target": "two_band",
+        "seed": 5,
+        "method": "full"
+      },
+      {
+        "target": "metal_dielectric_8",
+        "seed": 6,
+        "method": "full"
+      },
+      {
+        "target": "notch_550",
+        "seed": 6,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_6",
+        "seed": 6,
+        "method": "full"
+      },
+      {
+        "target": "broadband_absorber",
+        "seed": 6,
+        "method": "full"
+      },
+      {
+        "target": "two_band",
+        "seed": 6,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_12",
+        "seed": 6,
+        "method": "full"
+      },
+      {
+        "target": "metal_dielectric_8",
+        "seed": 7,
+        "method": "full"
+      },
+      {
+        "target": "broadband_absorber",
+        "seed": 7,
+        "method": "full"
+      },
+      {
+        "target": "two_band",
+        "seed": 7,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_6",
+        "seed": 7,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_12",
+        "seed": 7,
+        "method": "full"
+      },
+      {
+        "target": "notch_550",
+        "seed": 7,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_6",
+        "seed": 8,
+        "method": "full"
+      },
+      {
+        "target": "broadband_absorber",
+        "seed": 8,
+        "method": "full"
+      },
+      {
+        "target": "notch_550",
+        "seed": 8,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_12",
+        "seed": 8,
+        "method": "full"
+      },
+      {
+        "target": "metal_dielectric_8",
+        "seed": 8,
+        "method": "full"
+      },
+      {
+        "target": "two_band",
+        "seed": 8,
+        "method": "full"
+      },
+      {
+        "target": "two_band",
+        "seed": 9,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_12",
+        "seed": 9,
+        "method": "full"
+      },
+      {
+        "target": "notch_550",
+        "seed": 9,
+        "method": "full"
+      },
+      {
+        "target": "dielectric_6",
+        "seed": 9,
+        "method": "full"
+      },
+      {
+        "target": "metal_dielectric_8",
+        "seed": 9,
+        "method": "full"
+      },
+      {
+        "target": "broadband_absorber",
+        "seed": 9,
+        "method": "full"
+      }
+    ]
+  },
+  "targets": {
+    "broadband_absorber": "46963bc7a3f52689c1e86315dbbcf38ec4e3c68970d0a498a356fa172c26f057",
+    "dielectric_12": "f600ffc69c4e2afddc746604336f8cf8e7d72327f3bfef05feb190adefee1aaf",
+    "dielectric_6": "f13ab1299fcf71ebf9d0438e0a2d20c3370c27d5c289fb01ac68ef2b0536389f",
+    "metal_dielectric_8": "b1403c613320a209872b899760737903e508b6154fd282bd3c21337c3cb2fd0a",
+    "notch_550": "18de97a7bbb73dc08f827e7ff8014b42eb6b736b273f4f7f2d71c2ed2799b8df",
+    "two_band": "45c10754e3f7bdc94c3916194483fe364e945f41baf0c77231b2568baeee3da4"
+  },
+  "methods": [
+    "full"
+  ]
+}
