@@ -1,0 +1,191 @@
+"""Optical Decider/Writer prompts approved for the first Opto pilot."""
+
+SYSTEM = """You are designing optical multilayer coatings to match specified
+reflection and transmission spectra.
+
+Read TASK.md, MATERIALS/catalog.json, and CONTEXT/INDEX.json.
+Inspect the supplied optical constants, target spectra, and available
+evaluation results as needed.
+
+Use only the supplied materials, optical constants, geometry, and
+design bounds. The external evaluator determines the spectra and loss.
+Do not change the task, material database, or evaluator.
+
+Work only within the current request workspace, using the supplied
+workspace tools. For exploratory simulations, use the evaluator
+interface described in EVALUATOR_GUIDE.md and respect the request
+limits in RUN_LIMITS.json.
+
+Layer order is physically meaningful. List coating layers from
+incident air toward the glass substrate. The same material may
+reappear at nonadjacent positions.
+
+Follow the role specified in the current request:
+- Decider: choose complete ordered material sequences and a thickness
+  for every layer. Provide a concise design record with a brief
+  physical motivation. Do not defer scientific choices to the Writer.
+- Writer: preserve the Decider's choices and encode them according
+  to OUTPUT_GUIDE.json. Do not introduce new designs or silently
+  repair invalid scientific choices.
+
+Distinguish evaluated results from predictions. Do not claim a loss
+or successful response without an evaluator result.
+
+Use available feedback to improve promising designs while continuing
+to explore different material sequences. A previously evaluated
+sequence may be proposed with different thicknesses. Do not repeat
+an identical sequence-and-thickness candidate within a batch.
+"""
+
+TASK = """Design an optical coating whose reflection and transmission match
+the target spectra in TARGET.csv.
+
+Physical configuration:
+- Incident medium: air.
+- Coating: 1 to 20 ordered, homogeneous, isotropic layers.
+- Substrate: 500,000 nm of glass, treated incoherently.
+- Exit medium: air.
+- Interference within the coating is treated coherently.
+- The glass-to-air back interface is included.
+- Incidence: normal.
+- Wavelengths: 400 to 1,100 nm, inclusive, at 10 nm intervals.
+
+Allowed coating materials:
+Al, Ag, Al2O3, AlN, Ge, HfO2, ITO, MgF2, MgO, Si,
+Si3N4, SiO2, Ta2O5, TiN, TiO2, ZnO, ZnS, ZnSe.
+
+Use the wavelength-dependent n and k values supplied in
+MATERIALS/nk.csv. Do not substitute values from memory or other
+material databases.
+
+Design constraints:
+- Each layer must have a finite thickness between 10 and 500 nm,
+  inclusive. Thicknesses are continuous.
+- Adjacent layers must use different materials.
+- Nonadjacent repetition is allowed.
+- Air and the fixed glass substrate are not selectable coating layers.
+- Supply thicknesses in physical nanometres.
+
+Objective:
+Minimize the mean absolute error over both reflection and transmission:
+
+L = (1 / (2N)) * sum_i [
+      abs(R(lambda_i) - R_target(lambda_i))
+    + abs(T(lambda_i) - T_target(lambda_i))
+    ],
+
+where N = 71.
+
+R and T are power fractions, not percentages or field amplitudes.
+Every wavelength and both spectra have equal weight.
+There is no additional layer-count penalty in this objective.
+
+TARGET.csv is the authoritative numerical specification.
+"""
+
+HIDDEN_TARGET = """Match the supplied target spectra. Different material sequences may
+produce similar responses; there is no requirement to recover a
+particular reference structure.
+"""
+
+TWO_BAND_TARGET = """The desired coating reflects within 500–600 nm and 800–1,000 nm
+and transmits outside those bands.
+
+At sampled wavelengths inside either interval, including endpoints:
+R_target = 1 and T_target = 0.
+
+At all other sampled wavelengths:
+R_target = 0 and T_target = 1.
+
+These ideal targets need not be exactly attainable under the design
+constraints. Seek the lowest spectral loss.
+"""
+
+INITIAL = """This is the Decider stage of the first design round.
+
+Read the task, material information, and workspace context.
+Propose 10 candidate coatings satisfying the design constraints.
+
+For every candidate, specify:
+1. The complete ordered material sequence, from air to substrate.
+2. One thickness in nanometres for each layer.
+3. A brief physical motivation and, where available, the relevant
+   evaluator evidence.
+
+There are no previous search results in this initial request.
+Use the supplied specifications and material properties to choose
+concrete designs.
+
+Write the design record to DECIDER_DESIGNS.md and return the same
+record. Do not emit the final machine JSON.
+"""
+
+FOLLOWUP = """This is the Decider stage of a subsequent design round.
+
+Read the task and the current context files listed in
+CONTEXT/INDEX.json. Inspect the recorded losses, spectra, and
+wavelength-resolved residuals of relevant candidates.
+
+Propose 10 candidate coatings. Use the available evidence to improve
+promising material sequences and thicknesses, and explore alternatives
+where existing designs leave substantial spectral error.
+
+For every candidate, specify the complete ordered material sequence,
+one thickness in nanometres per layer, and a brief physical motivation.
+Identify any evaluator evidence supporting the proposal; distinguish
+untested changes from evaluated results.
+
+Write the design record to DECIDER_DESIGNS.md and return the same
+record. Do not emit the final machine JSON.
+"""
+
+WRITER = """This is the Writer stage.
+
+Read DECIDER_DESIGNS.md and OUTPUT_GUIDE.json.
+Encode the Decider's coatings without changing their material order,
+material identities, layer count, or thicknesses.
+
+Return one JSON object with a "candidates" array.
+Each candidate must contain:
+- "materials": an ordered array of exact catalogue material names.
+- "thickness_nm": an equally long array of finite numerical thicknesses.
+
+Check the layer-count bounds, thickness bounds, and prohibition on
+adjacent identical materials.
+
+Do not invent missing values, reorder layers, or substitute designs.
+Report unencodable candidates in WRITER_ISSUES.json using the format
+specified in OUTPUT_GUIDE.json; preserve unrelated valid candidates.
+
+Write the final JSON object to FINAL_RESPONSE.json and return the
+identical object, without Markdown fences or surrounding commentary.
+"""
+
+EVALUATOR_GUIDE = """Use native workspace file tools; no shell or external network.
+The host serves a capped, asynchronous file queue during the Decider stage.
+Write tool-requests/probe-01.request.json with the same candidates object as
+the final output (materials and thickness_nm per member). You may evaluate
+at most three candidates in total per round. Change the filename for a new
+request. Read tool-requests/probe-01.response.json for loss, spectra, and
+residuals; if it is not present yet, retry the read. Never overwrite requests.
+An evaluation scores exactly the supplied thicknesses; it does not refine
+them. Every attempted spectrum calculation counts against the run budget.
+Malformed records are rejected before simulation. Use cached evidence when
+possible; the tool is optional. Tool results alone do not insert a design
+into the numerical archive. Submit a design in the final batch for that.
+"""
+
+
+def task_description(kind="hidden"):
+    return TASK + "\n" + {"hidden": HIDDEN_TARGET, "two_band": TWO_BAND_TARGET,
+        "notch": "Reflect within 500–600 nm, including endpoints, and transmit outside. The ideal target need not be exactly attainable; minimize the specified MAE.",
+        "absorber": "Seek broadband absorption: R_target = T_target = 0 at every sampled wavelength. This ideal target need not be exactly attainable; minimize the specified MAE."}[kind]
+
+
+def bot_task(role, relative_request):
+    return ("Work only in the current workspace using native file tools; do not use "
+            "Bash or the network or inspect parent directories. Read SYSTEM_PROMPT.md, "
+            f"TASK.md, CONTEXT/INDEX.json, RUN_LIMITS.json, and {relative_request}. "
+            f"This is the {role} stage. Follow its output instructions exactly. "
+            "Use the evaluation queue only as described in EVALUATOR_GUIDE.md. "
+            "Respect the workspace tool-call limit in RUN_LIMITS.json.")

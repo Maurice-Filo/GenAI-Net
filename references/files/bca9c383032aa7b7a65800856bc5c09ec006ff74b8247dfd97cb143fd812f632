@@ -1,0 +1,394 @@
+"""Isolated Logic study: Julia-only fitting before rewards and LLM feedback.
+
+No production trainer, evaluator, optimizer, or Harness protocol is modified.
+Independent branches share worker capacity/accounting, never candidate caches.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import replace
+import json
+import math
+from pathlib import Path
+import threading
+import time
+
+from RL4CRN.parameter_optimization import JuliaOptimizer
+from RL4CRN.llm.harness_runner import HarnessDeciderWriterCRNGraph
+from RL4CRN.llm.schemas import CandidateEvaluation
+from RL4CRN.llm.workspace_loss_protocol import PROTOCOL
+from RL4CRN.search_exploration.engine import atomic_json
+from RL4CRN.search_exploration.evaluation import materialize
+from RL4CRN.search_exploration.harness import CachedEvaluation, CachedHarnessEvaluator, ExplorationHarnessClient
+from RL4CRN.search_exploration.store import fingerprint
+from RL4CRN.search_streams.engine import StreamTrainer
+from RL4CRN.search_streams.directional_harness import topology_union
+from RL4CRN.utils.input_interface import Trainer
+from comparisons.search_exploration.rpa_julia_only import JuliaRecords
+from comparisons.search_exploration.run_rpa_immediate_adagrad import four_starts
+
+
+def evaluation_ceiling(epochs, batch_size, numerical_updates, llm_updates,
+                       llm_every, llm_candidates, max_backtracks=8):
+    """A nonbinding accounting ceiling, including every possible backtrack."""
+    rounds = (epochs + llm_every - 1) // llm_every
+    return (epochs * batch_size * 4 * (1 + numerical_updates * (max_backtracks + 1))
+            + rounds * llm_candidates * (1 + llm_updates * (max_backtracks + 1)))
+
+
+def fit_starts(worker, library, experiment, candidate, *, seed, updates, starts,
+               bounds=(.001, 100.), on_start=None):
+    if starts not in (1, 4) or updates < 1:
+        raise ValueError("Expected one or four starts and positive update count")
+    pairs = sorted(zip(candidate["reaction_ids"], candidate["rates"]))
+    ids, rates = map(list, zip(*pairs))
+    vectors = four_starts(rates, seed, bounds) if starts == 4 else [rates]
+    model = worker.prepare(library.select(ids), experiment)
+    traces = []
+    for index, initial in enumerate(vectors):
+        # steps means updates. Do NOT pass evaluation_limit=updates: the initial
+        # evaluation and any rejected trials are additional, charged calls.
+        result = worker.optimize(model, [initial], method="adagrad", steps=updates,
+            learning_rate=.1, bounds=bounds, step_policy="feasible",
+            max_backtracks=8, timeout=None)["results"][0]
+        used = result["evaluations"]
+        if not 1 <= used <= 1 + 9 * updates:
+            raise RuntimeError("Unexpected Julia evaluation accounting")
+        accepted = result.get("state", {}).get("step", 0)
+        if not 0 <= accepted <= updates:
+            raise RuntimeError("Unexpected Julia update count")
+        if result["status"] == "ok" and accepted != updates:
+            raise RuntimeError("Successful fit did not execute the requested updates")
+        if result["status"] == "evaluation_budget_exhausted":
+            raise RuntimeError("Unexpected evaluation cap in an update-limited fit")
+        item = {"index": index, "initial_rates": initial, "requested_updates": updates,
+            "accepted_updates": accepted, **{key: result.get(key) for key in
+            ("status", "error", "evaluations", "scenario_solves", "completed_evaluations",
+             "best_loss", "best_rates", "history", "trials", "elapsed_s")}}
+        traces.append(item)
+        if on_start:
+            on_start(item)
+    valid = [r for r in traces if r["best_rates"] is not None and
+             r["best_loss"] is not None and math.isfinite(r["best_loss"])]
+    best = min(valid, key=lambda r: (r["best_loss"], r["index"])) if valid else None
+    history = traces[0].get("history") or []
+    return {"reaction_ids": ids, "supplied_rates": rates, "starts": traces, "best": best,
+        "supplied_loss": history[0]["loss"] if history else None,
+        "evaluations": sum(r["evaluations"] for r in traces),
+        "scenario_solves": sum(r["scenario_solves"] or 0 for r in traces),
+        "accepted_updates": sum(r["accepted_updates"] for r in traces)}
+
+
+class ImmediateJuliaPool:
+    """One bounded worker pool for both sources; no simulation-result reuse.
+
+    A returned LLM batch gets the next free slots, without interrupting a running
+    numerical fit. Model compilation caches contain physics, not search results.
+    """
+
+    def __init__(self, *, project, workers, library, experiment, evaluator, store,
+                 output, seed, numerical_updates=20, llm_updates=100,
+                 bounds=(.001, 100.), worker_factory=JuliaOptimizer):
+        self.library, self.experiment, self.store = library, experiment, store
+        self.records = JuliaRecords(evaluator, store)
+        self.seed, self.bounds = seed, bounds
+        self.numerical_updates, self.llm_updates = numerical_updates, llm_updates
+        self.output = Path(output) / "refinement_jobs"
+        self.output.mkdir(exist_ok=False)
+        self.slots, self.available = [], []
+        self.condition = threading.Condition()
+        self.waiting_llm = 0
+        self.compute_seconds = 0.
+        self.next_llm_id = 0
+        try:
+            for _ in range(workers):
+                worker = worker_factory(project=project, startup_timeout=300)
+                self.slots.append(worker)
+                self.available.append(worker)
+            atomic_json(Path(output) / "julia_workers.json", [w.info for w in self.slots])
+        except BaseException:
+            self.close()
+            raise
+
+    @contextmanager
+    def slot(self, branch):
+        with self.condition:
+            if branch == "llm":
+                self.waiting_llm += 1
+            try:
+                while not self.available or (branch == "numerical" and self.waiting_llm):
+                    self.condition.wait()
+                worker = self.available.pop()
+            finally:
+                if branch == "llm":
+                    self.waiting_llm -= 1
+        try:
+            yield worker
+        finally:
+            with self.condition:
+                self.available.append(worker)
+                self.condition.notify_all()
+
+    def llm_id(self):
+        with self.condition:
+            value = self.next_llm_id
+            self.next_llm_id += 1
+        return f"llm-proposal-{value}"
+
+    def fit(self, candidate, branch):
+        if branch not in ("llm", "numerical"):
+            raise ValueError("Unknown branch")
+        starts = 1 if branch == "llm" else 4
+        updates = self.llm_updates if branch == "llm" else self.numerical_updates
+        proposal_id = candidate["proposal_id"]
+        seed = int(fingerprint({"seed": self.seed, "proposal_id": proposal_id,
+                               "branch": branch, "purpose": "immediate-adagrad"})[:16], 16)
+        began = time.monotonic()
+        self.store.event("refinement_dispatched", {"branch": branch, "proposal_id": proposal_id,
+            "starts": starts, "updates_per_start": updates, "candidate": candidate})
+        def journal(item):
+            with self.store.transaction():
+                used = item["evaluations"]
+                self.store.count("expensive_evaluations", used)
+                self.store.count("evaluations/llm" if branch == "llm" else "evaluations/search", used)
+                self.store.count("julia/joint_evaluations", used)
+                self.store.count("julia/scenario_solves", item["scenario_solves"] or 0)
+                self.store.count(f"refinement/{branch}/starts", 1)
+                self.store.count(f"refinement/{branch}/accepted_updates", item["accepted_updates"])
+                self.store.event("refinement_start_complete", {"branch": branch,
+                    "proposal_id": proposal_id, **{k: v for k, v in item.items()
+                    if k not in ("history", "trials")}})
+                if self.store.count("expensive_evaluations") > self.store.budget:
+                    raise RuntimeError("Actual work exceeded the theoretical accounting ceiling")
+        try:
+            with self.slot(branch) as worker:
+                worker_began = time.monotonic()
+                result = fit_starts(worker, self.library, self.experiment, candidate,
+                    seed=seed, updates=updates, starts=starts, bounds=self.bounds, on_start=journal)
+                worker_seconds = time.monotonic() - worker_began
+            best = result["best"]
+            selected = {**candidate, "reaction_ids": result["reaction_ids"],
+                "rates": best["best_rates"] if best else result["supplied_rates"]}
+            summary = self.records.summary(selected, best["best_loss"] if best else None)
+            record = {**selected, **summary, "immediate_fitted": True,
+                "immediate_start_count": starts, "updates_per_start": updates,
+                "accepted_updates": result["accepted_updates"],
+                "joint_evaluations": result["evaluations"], "supplied_loss": result["supplied_loss"],
+                "supplied_rates": result["supplied_rates"], "all_starts_failed": best is None,
+                "fit_statuses": [item["status"] for item in result["starts"]],
+                "branch": branch, "parameter_operator": "immediate_julia_adagrad"}
+            # Publication is not archive admission. Independent LLM results are
+            # never published in the numerical result cache.
+            if branch == "numerical":
+                self.records.publish_fitted(selected, best["best_loss"] if best else None)
+            atomic_json(self.output / f"{proposal_id}.json", {"candidate": candidate,
+                "branch": branch, "seed": seed, "fit": result, "record": record,
+                "worker_seconds": worker_seconds, "elapsed_seconds": time.monotonic() - began})
+            with self.store.transaction():
+                self.store.count(f"refinement/{branch}/proposals_completed", 1)
+                self.store.event("refinement_complete", {**record, "worker_seconds": worker_seconds,
+                    "cumulative_evaluations": self.store.count("expensive_evaluations")})
+            with self.condition:
+                self.compute_seconds += worker_seconds
+            return record
+        except BaseException as error:
+            self.store.event("refinement_error", {"branch": branch, "proposal_id": proposal_id,
+                "error": str(error), "unfinished_call_cost": "unknown; run must not be marked complete"})
+            raise
+
+    def run(self, job):
+        record = self.fit(job["candidate"], "numerical")
+        return {"best": record, "calls": record["joint_evaluations"], "failures": [],
+            "cache_hits": 0, "termination": "completed", "packed_diagnostics": self.records.packed(record)}
+
+    def close(self):
+        for worker in self.slots:
+            worker.close()
+        self.slots = []
+
+
+class RefinedHarnessEvaluator(CachedHarnessEvaluator):
+    """Complete refinement inside evaluate_many, before graph memory is updated."""
+
+    def __init__(self, evaluator, service, pool):
+        super().__init__(evaluator, service)
+        self.pool = pool
+        self.fatal_error = None
+
+    def evaluate_many(self, candidates, **kwargs):
+        # Assign IDs in submission order, not in worker-completion order.
+        jobs = [(candidate, self.pool.llm_id()) for candidate in candidates]
+        with ThreadPoolExecutor(max_workers=len(self.pool.slots)) as executor:
+            return list(executor.map(lambda job: self.evaluate(job[0], proposal_id=job[1]), jobs))
+
+    def evaluate(self, candidate, *, proposal_id=None):
+        prepared = self.base._prepare_candidate(candidate)
+        if isinstance(prepared, CandidateEvaluation):
+            return prepared
+        ids, parameters = prepared
+        values = {"reaction_ids": list(ids), "rates": [float(p[0]) for p in parameters],
+            "proposal_id": proposal_id or self.pool.llm_id(), "source": "llm", "origin": "llm",
+            "parent_hash": None, "policy_version": None}
+        self.service.validate(values)
+        try:
+            record = self.pool.fit(values, "llm")
+            complete = bool(record["simulation_complete"])
+            refined_candidate = replace(candidate, reaction_ids=record["reaction_ids"],
+                parameter_values=[[v] for v in record["rates"]], metadata={**candidate.metadata,
+                    "supplied_candidate": candidate.to_dict(), "feedback_stage": "after_adagrad"})
+            env = materialize(self.base, record)
+            info = {"reward": record["loss"], "source": "LLM", "evaluation_backend": "julia",
+                "feedback_stage": "after_adagrad", "simulation_complete": complete,
+                "supplied_loss": record["supplied_loss"], "refined_rates": record["rates"],
+                "accepted_updates": record["accepted_updates"], "joint_evaluations": record["joint_evaluations"]}
+            env.state.last_task_info = info
+            message = (f"Julia AdaGrad outcome; requested_updates={record['updates_per_start']}; "
+                f"accepted_updates={record['accepted_updates']}; fit_statuses={record.get('fit_statuses')}; "
+                f"supplied_loss={record['supplied_loss']}; "
+                f"reaction_ids={record['reaction_ids']}; refined_rates={record['rates']}; "
+                + ("loss refers to these refined rates" if complete else "no feasible result"))
+            return CachedEvaluation(candidate=refined_candidate, valid=complete, env=env,
+                loss=record["loss"] if complete else None, message=message, task_info=info,
+                raw_actions=env.raw_actions_taken, exploration_record=record)
+        except BaseException as error:
+            self.fatal_error = error
+            raise
+
+
+class LogicImmediateTrainer(StreamTrainer):
+    method_name = "logic-immediate-julia-refined-feedback-v1"
+
+    def __init__(self, *args, communication_mode, **kwargs):
+        if communication_mode not in ("full", "none"):
+            raise ValueError("This study has only full duplex and independent operation")
+        self.communication_mode = communication_mode
+        self.llm_records = []
+        self.llm_rounds_merged = 0
+        self.terminal_union = None
+        self._withholding_context = False
+        super().__init__(*args, **kwargs)
+
+    def context(self):
+        context = super().context()
+        # This is an epoch-limited study, not an evaluation-limited one. Avoid
+        # feeding the unused worst-case accounting ceiling or other branch cost.
+        context[3] = self.state.epoch / self.config.epochs
+        return context
+
+    def attach_harness(self, *, dsh_home, prompt, every=5, candidates=10,
+                       model="deepseek-v4-flash", request_timeout=3600.):
+        self.harness_evaluator = RefinedHarnessEvaluator(self.evaluator, self.service, self.search_pool)
+        client = ExplorationHarnessClient(workspace_root=self.output / "harness-workspaces",
+            dsh_home=dsh_home, model=model, provider="deepseek-official", timeout_seconds=request_timeout,
+            candidate_validation_policy="independent-members", harness_protocol=PROTOCOL)
+        graph = HarnessDeciderWriterCRNGraph(client=client, evaluator=self.harness_evaluator,
+            writer_retry_limit=0, max_workspace_evaluations=0, max_literature_searches=0)
+        self.configure_llm_graph(graph, every=every, task_description=prompt, num_candidates=candidates,
+            withhold_initial_hof=True, cross_communication=self.communication_mode == "full",
+            add_to_hall_of_fame=self.communication_mode == "full", max_in_flight=1,
+            jsonl_path=self.output / "llm_evaluations.jsonl")
+
+    def _check_harness_error(self):
+        error = getattr(getattr(self, "harness_evaluator", None), "fatal_error", None)
+        if error is not None:
+            raise RuntimeError("LLM Julia refinement failed; no direct-only fallback") from error
+
+    def _maybe_run_llm_graph(self, epoch):
+        self._check_harness_error()
+        self._withholding_context = bool(self._llm_loop and epoch == self._llm_loop["start_epoch"])
+        try:
+            return super()._maybe_run_llm_graph(epoch)
+        finally:
+            self._withholding_context = False
+
+    def _sil_feedback_summary(self):
+        return "Initial request: numerical evidence withheld." if self._withholding_context else super()._sil_feedback_summary()
+
+    def forbidden_topology_summary(self, limit=10):
+        return "No dynamic topology exclusions; static reaction masks apply."
+
+    def _record(self, record, source, proposal_id):
+        if self.communication_mode == "none" and (source == "llm" or record.get("origin") == "llm"):
+            raise RuntimeError("Independent LLM lineage cannot enter numerical archive/EIL")
+        expected = 1 if source == "llm" else 4
+        if not record.get("immediate_fitted") or record.get("immediate_start_count") != expected:
+            raise RuntimeError("Reward/archive attempted before the required immediate refinement")
+        record = {**record, "parameter_operator": "immediate_julia_adagrad"}
+        if source == "llm":
+            self.search_pool.records.publish_fitted(record, record["loss"] if record["simulation_complete"] else None)
+        result = super()._record(record, source, proposal_id)
+        for env in self.s.mult_env.hall_of_fame:
+            info = env.state.last_task_info
+            if info.get("exploration_source"):
+                info["source"] = info["exploration_source"].upper()
+        return result
+
+    def _collect_llm_graph_result(self, **kwargs):
+        # The base collector copies already-refined evaluations to own memory.
+        # Explicit admission below keeps independent outcomes out of discovery.
+        result = Trainer._collect_llm_graph_result(self, **kwargs)
+        self._check_harness_error()
+        settings = self._llm_loop
+        if not settings:
+            return result
+        settings["isolated_candidates"].clear()
+        if result is not None:
+            self.llm_rounds_merged += 1
+            for evaluation in result.evaluations:
+                record = getattr(evaluation, "exploration_record", None)
+                if record is None:
+                    continue
+                self.llm_records.append(record)
+                if evaluation.valid and self.communication_mode == "full":
+                    gain, _ = self._record(record, "llm", record["proposal_id"])
+                    self.external_gain += gain
+            with (self.output / "refined_llm_proposals.jsonl").open("a") as stream:
+                for evaluation in result.evaluations:
+                    stream.write(json.dumps(evaluation.to_log_record(), sort_keys=True) + "\n")
+        atomic_json(self.output / "llm_history.json", settings["history"])
+        return result
+
+    def _schedule(self, records):
+        # Every proposal was already fitted. No 20% scheduler or second pass.
+        return 0
+
+    def step_epoch(self):
+        super().step_epoch()
+        count = self.state.epoch * self.config.batch_size
+        if self.store.count("refinement/numerical/proposals_completed") != count or self.store.count("refinement/numerical/starts") != 4 * count:
+            raise RuntimeError("Numerical refinement coverage audit failed")
+        self.store.event("refined_policy_update", {"epoch": self.state.epoch,
+            "proposals_completed": count, "policy_version": self.learner.version,
+            "eil_enabled": self.config.imitation_weight > 0,
+            "llm_elites_allowed": self.communication_mode == "full"})
+
+    def metrics(self, *args, **kwargs):
+        metrics = super().metrics(*args, **kwargs)
+        metrics.update({"LLM/merged_rounds": self.llm_rounds_merged,
+            "LLM/refined_proposals": len(self.llm_records),
+            "LLM/pending_rounds": len((self._llm_loop or {}).get("jobs", [])),
+            "Timing/refinement_worker_seconds": self.search_pool.compute_seconds})
+        return metrics
+
+    def finish(self):
+        counts = self._snapshot_evaluation_counts(self.state.epoch)
+        self.persist_hof_boundary(epoch=self.state.epoch, boundary="training_boundary",
+            rl_evaluations=counts["rl"], llm_final_evaluations=counts["llm_final"],
+            llm_tool_evaluations=0, total_evaluations=counts["total"])
+        atomic_json(self.output / "status.json", {"status": "draining_llm", "epoch": self.state.epoch})
+        self.wait_for_llm_graph(timeout=None)
+        self._check_harness_error()
+        super().finish()
+        numerical = [json.loads(row[0]) for row in self.store.db.execute("SELECT payload FROM designs")]
+        self.terminal_union = topology_union(numerical, self.llm_records, self.config.quality_threshold)
+        atomic_json(self.output / "terminal_union.json", self.terminal_union)
+
+    def persist_hof_boundary(self, **kwargs):
+        counts = self._snapshot_evaluation_counts(self.state.epoch)
+        kwargs.update(rl_evaluations=counts["rl"], llm_final_evaluations=counts["llm_final"],
+                      llm_tool_evaluations=0, total_evaluations=counts["total"])
+        return super().persist_hof_boundary(**kwargs)
+
+    def close_streams(self):
+        self.clear_llm_graph(wait=True)
+        super().close_streams()

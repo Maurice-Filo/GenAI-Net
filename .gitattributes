@@ -1,0 +1,4 @@
+references/files/* binary
+references/optogpt/weights.* binary
+environment/wheels/*.whl binary
+*.tar.gz binary

@@ -1,0 +1,14 @@
+{
+  "archive": "logic-policy-data.tar.gz",
+  "sha256": "a433938f41fd75106ba55d384c71a7b0f4b3181bdc1f862c0a42b299f9975504",
+  "files": {
+    "policy/checkpoints.csv": "e037473c385a2a3b6445243b7950124be6e90449cddab132a0af3aedb5f00b4a",
+    "policy/figure9_robust_counts.csv": "cf17b09c5eebe82fcde7f0e76055bb7e8c88828fa8c8e52c171429f579eb7653",
+    "policy/matched.json": "d3260c0a955faa11227ef6c2fc0042e615da363ead155aa3c26af6eb74418460",
+    "policy/perturbation-protocol.json": "4cff3813e58506c860b081c6e8cd389aa8e246093327bcef945d5b5b4967e776",
+    "policy/protocol.json": "89f0716a8c8439e3bbf79b51dda4ed20b81bac7af1c71c6608947c1534f71076",
+    "policy/resources.csv": "2ff047cf05743789fecb5dcb81f03190d1620348ccca1590cad05616fa93e5e1",
+    "policy/terminal-no_policy.json": "724706351470955220f8ea3c7e82b7d130b1426944ff1e57df94462e2947a9c5",
+    "policy/terminal-with_policy.json": "8af1e1286080d3de83964c1f9e12eb71ff88509aa312dc1da3822b5b7f45d54b"
+  }
+}

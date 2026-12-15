@@ -1,0 +1,171 @@
+"""Full-duplex companion with zero EIL weight; all refinement remains unchanged."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import sys
+import tarfile
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--communication-mode", choices=("full",), required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--task-config", type=Path, default=HERE / "configs/logic-immediate-task.json")
+    parser.add_argument("--prompt", type=Path, default=HERE / "prompts/logic-immediate-refined-feedback.md")
+    parser.add_argument("--julia-project", type=Path, default=ROOT.parent / "SynthEvo/SynthEvo")
+    parser.add_argument("--dsh-home", type=Path, default=Path.home() / "ai-workspaces/deepseek-test/.dsh-home")
+    parser.add_argument("--seed", type=int, default=2001)
+    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--workers", type=int, default=7)
+    parser.add_argument("--numerical-updates", type=int, default=20)
+    parser.add_argument("--llm-updates", type=int, default=100)
+    parser.add_argument("--llm-every", type=int, default=5)
+    parser.add_argument("--llm-candidates", type=int, default=10)
+    parser.add_argument("--llm-timeout", type=float, default=3600.)
+    parser.add_argument("--no-llm", action="store_true", help="Offline numerical validation only")
+    args = parser.parse_args()
+    if min(args.epochs, args.batch_size, args.workers, args.numerical_updates,
+           args.llm_updates, args.llm_every, args.llm_candidates) < 1:
+        parser.error("Counts must be positive")
+    for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "JULIA_NUM_THREADS"):
+        os.environ[name] = "1"
+    os.environ.setdefault("MPLCONFIGDIR", str(ROOT / ".runtime/matplotlib"))
+    import torch
+    torch.set_num_threads(1)
+    from RL4CRN.search_exploration.config import ExplorationConfig
+    from RL4CRN.search_exploration.engine import atomic_json
+    from RL4CRN.search_exploration.evaluation import build, EvaluationService
+    from RL4CRN.search_exploration.session import build_session
+    from RL4CRN.search_exploration.store import fingerprint
+    from RL4CRN.search_streams.store import CompactStore
+    from RL4CRN.search_streams.julia_adapter import task_experiment
+    from RL4CRN.llm.workspace_loss_protocol import SYSTEM_PROMPT, graph_spec
+    from comparisons.search_exploration.logic_immediate import (
+        ImmediateJuliaPool, LogicImmediateTrainer, evaluation_ceiling,
+    )
+
+    ceiling = evaluation_ceiling(args.epochs, args.batch_size, args.numerical_updates,
+        args.llm_updates, args.llm_every, args.llm_candidates)
+    cfg = ExplorationConfig(seed=args.seed, epochs=args.epochs, batch_size=args.batch_size,
+        evaluation_budget=ceiling, workers=args.workers, quality_threshold=.05, imitation_weight=0.,
+        fit_evaluations=4 * (args.numerical_updates + 1), fit_seconds=None, evaluation_seconds=None)
+    task_config = json.loads(args.task_config.read_text())
+    task_config["search"]["seed"] = args.seed
+    task_config["search"]["candidate_budget"] = ceiling
+    task_config["rl4crn"].update(batch_size=args.batch_size, n_cpus=args.workers, epochs=args.epochs)
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    lock = (output / "run.lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    began = time.monotonic()
+    trainer = pool = store = None
+    try:
+        evaluator, task, session_cfg = build("logic", task_config, cfg.rate_min, cfg.rate_max)
+        if evaluator.max_added_reactions != 5 or evaluator.forbidden_reaction_ids != frozenset(range(5)):
+            raise ValueError("Unexpected Logic reaction budget or starter mask")
+        library, experiment = task_experiment(evaluator, task)
+        prompt = args.prompt.read_text()
+        # Freeze the code defining this run, including imported legacy helpers.
+        sources = [Path(__file__), HERE / "run_logic_immediate.py", HERE / "logic_immediate.py", HERE / "rpa_julia_only.py",
+            HERE / "run_rpa_immediate_adagrad.py", args.prompt.resolve(), args.task_config.resolve(),
+            ROOT / "RL4CRN/utils/input_interface.py", ROOT / "tools/dsh_bwrap_resolved_tmp.sh",
+            ROOT / "tools/dsh_headless_continuing_runner.mjs"]
+        for directory in ("search_exploration", "search_streams", "parameter_optimization", "llm"):
+            sources.extend(p for p in (ROOT / "RL4CRN" / directory).iterdir() if p.suffix in (".py", ".jl"))
+        def digest(p):
+            return hashlib.sha256(p.read_bytes()).hexdigest()
+        manifest = {"schema": LogicImmediateTrainer.method_name, "task": "logic", "config": cfg.to_dict(),
+            "task_config": task_config, "communication_mode": args.communication_mode,
+            "experiment_variant": "full-duplex-no-eil",
+            "loss_authority": "julia", "python_physical_evaluation": "disabled",
+            "stop_rule": "100 epochs (or explicit validation override), then drain pending LLM work",
+            "accounting_ceiling": ceiling, "accounting_ceiling_is_stopping_rule": False,
+            "numerical_refinement": {"sources": ["rl", "ga", "random"], "starts": 4,
+                "updates_per_start": args.numerical_updates,
+                "initialization": "supplied/inherited; lognormal sigma=.5; two log-uniform",
+                "before_reward_and_policy_update": True},
+            "llm_refinement": {"starts": 1, "updates": args.llm_updates,
+                "initialization": "supplied parameters", "enabled_in_both_arms": True,
+                "own_feedback": "best refined rates and loss before next request"},
+            "optimizer": {"name": "Julia AdaGrad", "learning_rate": .1, "parameterization": "log rates",
+                "bounds": [.001, 100.], "feasibility_backtracks": 8, "result": "best evaluated iterate"},
+            "no_simulation_result_reuse": True, "old_admission_scheduler": "disabled",
+            "policy_progress_feature": "completed epoch fraction", "eil_weight": cfg.imitation_weight,
+            "legacy_config_optimizer_field": "unused; numerical and LLM refinement both use Julia AdaGrad",
+            "harness": not args.no_llm, "offline_validation_only": args.no_llm,
+            "model": "deepseek-v4-flash", "model_served_expected": "V4.1 Flash (1017)",
+            "provider": "deepseek-official", "llm_every": args.llm_every, "llm_candidates": args.llm_candidates,
+            "max_in_flight": 1, "withhold_initial_hof": True, "exploratory_evaluations": 0,
+            "llm_timeout_seconds": args.llm_timeout, "cost_ceiling": None,
+            "workers_shared_by_both_branches": args.workers, "compute_threads_per_worker": 1,
+            "cpu_affinity": sorted(os.sched_getaffinity(0)), "python": platform.python_version(),
+            "python_executable": sys.executable, "torch": torch.__version__,
+            "task_prompt_sha256": digest(args.prompt),
+            "system_prompt_sha256": hashlib.sha256(SYSTEM_PROMPT.encode()).hexdigest(),
+            "role_prompts": {n.name: n.prompt_template for n in graph_spec().nodes if n.name in ("Decider", "Writer")},
+            "source_hashes": {str(p.relative_to(ROOT)): digest(p) for p in sorted(set(sources))}}
+        identity = fingerprint(manifest)
+        atomic_json(output / "manifest.json", {**manifest, "identity": identity})
+        with tarfile.open(output / "source.tar.gz", "w:gz") as archive:
+            for path in sorted(set(sources)):
+                archive.add(path, arcname=str(path.relative_to(ROOT)))
+        atomic_json(output / "status.json", {"status": "initializing", "epoch": 0})
+        session_cfg.policy.deep_layer_size = 1024
+        session_cfg.train.seed, session_cfg.train.batch_size = cfg.seed, cfg.batch_size
+        session_cfg.train.n_cpus = args.workers
+        session_cfg.train.hall_of_fame_size = cfg.compatibility_hof_size
+        session_cfg.train.forbidden_topology_m = 0
+        session = build_session(session_cfg, task, device="cpu", logger=None)
+        def python_disabled(*unused, **unused_kwargs):
+            raise RuntimeError("Python physical evaluation is disabled for this Julia-only study")
+        evaluator.evaluate = task.compute_reward = python_disabled
+        store = CompactStore(output / "exploration.sqlite", ceiling, identity, search_reserve=0, wait_timeout=None)
+        pool = ImmediateJuliaPool(project=args.julia_project, workers=args.workers, library=library,
+            experiment=experiment, evaluator=evaluator, store=store, output=output, seed=cfg.seed,
+            numerical_updates=args.numerical_updates, llm_updates=args.llm_updates)
+        allowed = [r.ID for r in evaluator.library.reactions if r.ID not in evaluator.forbidden_reaction_ids]
+        service = EvaluationService(store, None, allowed, evaluator.max_added_reactions, (cfg.rate_min, cfg.rate_max))
+        trainer = LogicImmediateTrainer(session, evaluator, service, cfg, output,
+            communication_mode=args.communication_mode, search_pool=pool, optimization_pool=None,
+            optimization_workers=1, queue_capacity=1, optimize_per_epoch=1)
+        trainer.telemetry.evaluation_label = "Julia joint loss/gradient evaluations"
+        if not args.no_llm:
+            trainer.attach_harness(dsh_home=args.dsh_home, prompt=prompt, every=args.llm_every,
+                candidates=args.llm_candidates, request_timeout=args.llm_timeout)
+        atomic_json(output / "status.json", {"status": "running", "epoch": 0, "updated_at": time.time()})
+        while trainer.state.epoch < cfg.epochs:
+            trainer.step_epoch()
+            print(json.dumps({"epoch": trainer.state.epoch, **trainer.last_metrics}), flush=True)
+        trainer.finish()
+        result = {"status": "complete", "epochs": trainer.state.epoch,
+            "elapsed_seconds": time.monotonic() - began, "metrics": trainer.last_metrics,
+            "counters": store.counters(), "terminal_union": trainer.terminal_union,
+            "python_evaluator_disabled": True, "termination": "epochs_and_pending_llm_refinement_drained"}
+        atomic_json(output / "completed.json", result)
+        atomic_json(output / "status.json", result)
+    except BaseException as error:
+        atomic_json(output / "failed.json", {"type": type(error).__name__, "message": str(error)})
+        atomic_json(output / "status.json", {"status": "failed", "message": str(error)})
+        raise
+    finally:
+        if trainer:
+            trainer.close_streams()
+            trainer.close_results_database()
+        if pool:
+            pool.close()
+        if store:
+            store.close()
+
+
+if __name__ == "__main__":
+    main()

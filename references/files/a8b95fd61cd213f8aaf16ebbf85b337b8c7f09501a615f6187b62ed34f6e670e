@@ -1,0 +1,206 @@
+"""Pinned released OptoGPT, constrained sampling, and matched AdaGrad refinement."""
+import argparse
+import ast
+import hashlib
+import json
+from pathlib import Path
+import time
+import types
+
+import numpy as np
+import torch
+
+from .contracts import validate_candidate
+from .search import MeteredSimulator, write_json
+
+CHECKPOINT_HASH = "a7677602ae8dae60dababde9bd3981ad16be61430a22e797ba359b1d01921d85"
+
+
+class _NoamState:
+    pass
+
+
+class _AdamState:
+    pass
+
+
+def _plain_dict(*args):
+    return {}
+
+
+def convert_checkpoint(directory):
+    """Read legacy optimizer states as inert objects, without arbitrary unpickling."""
+    directory = Path(directory)
+    raw = directory / "optogpt.pt"
+    if hashlib.sha256(raw.read_bytes()).hexdigest() != CHECKPOINT_HASH:
+        raise ValueError("Unexpected OptoGPT checkpoint hash")
+    allowed = [argparse.Namespace, dict, (_plain_dict, "collections.defaultdict"),
+               (_NoamState, "core.trains.train.NoamOpt"), (_AdamState, "torch.optim.adam.Adam")]
+    with torch.serialization.safe_globals(allowed):
+        data = torch.load(raw, map_location="cpu", weights_only=True)
+    torch.save(data["model_state_dict"], directory / "optogpt_weights.pt")
+    write_json(directory / "optogpt_config.json", vars(data["configs"]))
+    write_json(directory / "conversion.json", {"source_sha256": CHECKPOINT_HASH, "epoch": data["epoch"],
+        "safe_weights_only_loader": True,
+        "weights_sha256": hashlib.sha256((directory / "optogpt_weights.pt").read_bytes()).hexdigest()})
+
+
+class OptoGPT:
+    def __init__(self, checkpoint_dir):
+        directory = Path(checkpoint_dir)
+        if not (directory / "conversion.json").exists():
+            convert_checkpoint(directory)
+        weights = directory / "optogpt_weights.pt"
+        if hashlib.sha256(weights.read_bytes()).hexdigest() != json.loads((directory / "conversion.json").read_text())["weights_sha256"]:
+            raise ValueError("Converted weights changed")
+        self.config = json.loads((directory / "optogpt_config.json").read_text())
+        source = Path(__file__).parent / "vendor/optogpt/optogpt/core/models/transformer.py"
+        tree = ast.parse(source.read_text(), filename=str(source))
+        # word_tokenize is imported but never used by the authors' model.
+        tree.body = [n for n in tree.body if not (isinstance(n, ast.ImportFrom) and n.module == "nltk")]
+        module = types.ModuleType("opto_upstream_transformer")
+        exec(compile(tree, str(source), "exec"), module.__dict__)
+        self.upstream = module
+        c = self.config
+        self.model = module.make_model_I(c["spec_dim"], c["struc_dim"], c["layers"], c["d_model"],
+                                         c["d_ff"], c["head_num"], c["dropout"])
+        self.model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True), strict=True)
+        self.model.eval()
+        self.vocab = c["struc_word_dict"]
+        self.words = {v: k for k, v in self.vocab.items()}
+        self.tokens_by_material = {}
+        for word, token in self.vocab.items():
+            if "_" in word:
+                self.tokens_by_material.setdefault(word.split("_")[0], []).append(token)
+
+    @torch.no_grad()
+    def generate(self, target, count, seed, *, greedy=False, constrained=True):
+        """Top-k=10/top-p=.9 sampling, common physical constraints, no training."""
+        generator = torch.Generator().manual_seed(seed)
+        src = torch.as_tensor(target, dtype=torch.float32).reshape(1, 1, 142).expand(count, -1, -1)
+        ys = torch.full((count, 1), self.vocab["BOS"], dtype=torch.long)
+        sequences = [[] for _ in range(count)]
+        finished = [False] * count
+        for layer in range(20):
+            out = self.model(src, ys, None, self.upstream.subsequent_mask(ys.shape[1]))
+            logits = self.model.generator(out[:, -1]).clone()
+            if constrained:
+                valid = torch.zeros_like(logits, dtype=torch.bool)
+                for ids in self.tokens_by_material.values():
+                    valid[:, ids] = True
+                if layer:
+                    valid[:, self.vocab["EOS"]] = True
+                    for i, sequence in enumerate(sequences):
+                        if sequence:
+                            valid[i, self.tokens_by_material[sequence[-1].split("_")[0]]] = False
+                logits = logits.masked_fill(~valid, -torch.inf)
+            if greedy:
+                sampled = logits.argmax(-1)
+            else:
+                values, ids = logits.topk(10, dim=-1)
+                probabilities = logits.softmax(-1).gather(1, ids)
+                # Keep the token crossing the cumulative .9 cutoff, as upstream.
+                remove = probabilities.cumsum(-1) - probabilities >= .9
+                probabilities = probabilities.masked_fill(remove, 0)
+                sampled = ids.gather(1, torch.multinomial(probabilities, 1, generator=generator)).squeeze(1)
+            for i, token in enumerate(sampled.tolist()):
+                if finished[i]:
+                    continue
+                word = self.words[token]
+                if word == "EOS":
+                    finished[i] = True
+                else:
+                    sequences[i].append(word)
+            ys = torch.cat([ys, sampled[:, None]], dim=1)
+            if all(finished):
+                break
+        candidates = []
+        for sequence in sequences:
+            candidate = {"materials": [s.split("_")[0] for s in sequence],
+                         "thickness_nm": [float(s.split("_")[1]) for s in sequence]}
+            if constrained:
+                validate_candidate(candidate)
+            candidates.append(candidate)
+        return candidates
+
+
+def run(target_dir, method, seed, checkpoint_dir):
+    torch.set_num_threads(1)
+    target_dir = Path(target_dir)
+    protocol = json.loads((target_dir / "protocol.json").read_text())
+    path = target_dir / "runs" / f"{method}-seed-{seed:03d}"
+    path.mkdir(exist_ok=False)
+    target = np.load(target_dir / "target.npy")
+    budget, steps = protocol["evaluation_budget"], protocol["refinement_updates"]
+    meter = MeteredSimulator(path, target, budget)
+    rng = np.random.default_rng(seed)
+    begun, cpu = time.monotonic(), time.process_time()
+    records, direct = [], []
+    try:
+        if method == "optogpt":
+            load_begun = time.monotonic()
+            model = OptoGPT(checkpoint_dir)
+            load_seconds = time.monotonic() - load_begun
+            count = budget // (1 + 4 * (steps + 1))
+            generation_begun = time.monotonic()
+            candidates = model.generate(target, 1, seed, greedy=True)
+            while len(candidates) < count:
+                size = min(16, count-len(candidates))
+                candidates.extend(model.generate(target, size, seed * 1000 + len(candidates)))
+            generation_seconds = time.monotonic() - generation_begun
+            for i, candidate in enumerate(candidates):
+                direct.append({**meter.score(candidate, "optogpt_direct"), "candidate_index": i,
+                               "decoding": "greedy" if i == 0 else "top_k_10_top_p_0.9"})
+            write_json(path / "direct_candidates.json", direct)
+            # Record greedy and best-of-N before any local optimization.
+            write_json(path / "inference.json", {"load_seconds": load_seconds,
+                "generation_seconds": generation_seconds, "candidate_count": len(direct),
+                "greedy_loss": direct[0]["loss"], "best_raw_loss": min(r["loss"] for r in direct),
+                "checkpoint_sha256": CHECKPOINT_HASH, "checkpoint_epoch": 146,
+                "constraint_mask": "special tokens, empty EOS, adjacent repeated material; cap 20 layers",
+                "decoding": "one greedy plus top-k=10/top-p=.9 samples; not a reproduction of published aggregate scores"})
+            candidates = sorted(direct, key=lambda r: (r["loss"], r["candidate_index"]))
+        elif method == "alternating":
+            pairs = [("SiO2", "Ta2O5"), ("SiO2", "TiO2"), ("MgF2", "Ta2O5"), ("SiO2", "Ag")]
+            sequences = []
+            for length in range(1, 21):
+                for pair in pairs:
+                    for offset in (0, 1):
+                        sequence = tuple(pair[(j+offset) % 2] for j in range(length))
+                        if sequence not in sequences:
+                            sequences.append(sequence)
+            rng.shuffle(sequences)
+            candidates = [{"materials": list(s), "thickness_nm": [100.] * len(s)} for s in sequences]
+        else:
+            raise ValueError(method)
+        with (path / "designs.jsonl").open("w", buffering=1) as stream:
+            for candidate in candidates:
+                if meter.remaining < 4 * (steps + 1):
+                    break
+                record = meter.refine(candidate["materials"], rng, steps=steps,
+                    first_nm=candidate["thickness_nm"], source=method + "_refined")
+                records.append(record)
+                stream.write(json.dumps(record) + "\n")
+                write_json(path / "progress.json", {"status": "running", "method": method, "seed": seed,
+                    "evaluations": meter.used, "budget": budget, "best_loss": meter.best["loss"],
+                    "elapsed_seconds": time.monotonic()-begun})
+        summary = {"status": "completed", "method": method, "seed": seed,
+            "charged_evaluations": meter.used, "unused_allowance": meter.remaining,
+            "elapsed_seconds": time.monotonic()-begun, "main_process_cpu_seconds": time.process_time()-cpu,
+            "best": meter.best, "refined_candidates": len(records), "raw_candidates": len(direct)}
+        write_json(path / "summary.json", summary)
+        write_json(path / "progress.json", {**{k: v for k, v in summary.items() if k != "best"},
+            "best_loss": meter.best["loss"]})
+        return summary
+    finally:
+        meter.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--method", choices=["alternating", "optogpt"], required=True)
+    parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--checkpoint-dir", type=Path, required=True)
+    args = parser.parse_args()
+    run(args.output, args.method, args.seed, args.checkpoint_dir)

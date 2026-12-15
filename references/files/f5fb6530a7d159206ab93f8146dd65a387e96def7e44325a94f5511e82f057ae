@@ -1,0 +1,419 @@
+"""Prepare and run the small optical pilot; live calls require --live.
+
+Examples:
+  python -m Opto.benchmark prepare --output Opto/runs/pilot
+  python -m Opto.benchmark campaign --output Opto/runs/pilot --live
+  python -m Opto.benchmark analyze --output Opto/runs/pilot
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+
+import numpy as np
+import torch
+
+from . import prompts
+from .harness import OpticalHarnessClient, csv_text, run_round, workspace_files
+from .materials import WAVELENGTHS_NM
+from .search import Archive, MeteredSimulator, StructuralPolicy, mutate, random_sequence, write_json
+from .simulator import Simulator
+
+METHODS = ("full", "independent", "numerical", "random")
+CHANNELS = {"full": (True, True), "insertion": (True, False),
+            "return": (False, True), "independent": (False, False)}
+LABELS = {"full": "Full duplex", "independent": "Independent", "numerical": "Numerical", "random": "Random + AdaGrad"}
+ROOT = Path(__file__).resolve().parent
+DEFAULT_DSH_HOME = (Path.home() / ".config/genainet-dsh")
+
+
+def prepare(output, *, budget=50000, steps=100, seeds=(0, 1, 2), kind="hidden", concurrency=10,
+            target_override=None, reference_override=None, methods=METHODS):
+    if steps < 0 or budget < 3 * 4 * (steps + 1) or not seeds or len(set(seeds)) != len(seeds) or concurrency < 1:
+        raise ValueError("Invalid pilot counts or insufficient budget for three phases")
+    output = Path(output).resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    (output / "runs").mkdir()
+    simulator = Simulator()
+    if target_override is not None:
+        target = np.asarray(target_override, dtype=float)
+        if target.shape != (1, 142) or not np.isfinite(target).all():
+            raise ValueError("Target must contain 71 finite R and T values")
+        if reference_override is not None:
+            write_json(output / "private_target.json", reference_override)
+    elif kind == "hidden":
+        rng = np.random.default_rng(20261111)
+        pool = ["Al2O3", "HfO2", "MgF2", "Si3N4", "SiO2", "Ta2O5"]
+        materials = []
+        for _ in range(8):
+            materials.append(str(rng.choice([m for m in pool if not materials or m != materials[-1]])))
+        thickness = rng.uniform(30., 180., len(materials)).tolist()
+        target = simulator.reference(materials, thickness).vector().numpy()
+        reference = {"materials": materials, "thickness_nm": thickness,
+                     "generator_seed": 20261111, "not_exposed_to_llm": True}
+        write_json(output / "private_target.json", reference)
+    else:
+        r = (((WAVELENGTHS_NM >= 500) & (WAVELENGTHS_NM <= 600)) |
+             ((WAVELENGTHS_NM >= 800) & (WAVELENGTHS_NM <= 1000))).astype(float)
+        target = np.r_[r, 1-r][None]
+    np.save(output / "target.npy", target)
+    (output / "TARGET.csv").write_text(csv_text(["wavelength_nm", "R_target", "T_target"], zip(WAVELENGTHS_NM, target[0, :71], target[0, 71:])))
+    # Source snapshot permits ongoing development without altering launched runs.
+    shutil.copytree(ROOT, output / "source" / "Opto",
+                    ignore=shutil.ignore_patterns("runs", "checkpoints", "reports", "__pycache__", ".pytest_cache", ".mplconfig", "validation", "tests"))
+    snapshot = output / "source" / "Opto"
+    hashes = {str(p.relative_to(snapshot)): hashlib.sha256(p.read_bytes()).hexdigest()
+              for p in sorted(snapshot.rglob("*")) if p.is_file()}
+    write_json(output / "source_sha256.json", hashes)
+    transport = Path(__import__("RL4CRN.llm.harness_client", fromlist=["__file__"]).__file__)
+    protocol = {
+        "protocol": "opto-pilot-v1", "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "task_kind": kind, "seeds": list(seeds), "methods": list(methods),
+        "evaluation_budget": budget, "refinement_updates": steps, "starts": 4,
+        "first_numerical_start_nm": 100, "other_starts": "Independent log-uniform thicknesses in [10,500] nm, three starts per job",
+        "llm_refinement": "Full: supplied thicknesses plus three random starts; Independent: supplied-thickness evaluation only",
+        "communication": "Three synchronous rounds, before numerical work and near 1/3 and 2/3 of charged allowance",
+        "rounds_per_llm_run": 3, "candidates_per_round": 10, "exploratory_candidates_per_round": 3,
+        "provider": "deepseek-official", "model_called": "deepseek-v4-flash", "role_timeout_seconds": 900,
+        "stage_invocations_per_round": 2, "automatic_writer_retries": 0,
+        "logical_rounds_vs_api_calls": "A round contains Decider and Writer; each agent may make multiple provider turns using file tools",
+        "cohort_size": 8, "mixture": {"rl": 4, "ga": 2, "random": 2},
+        "policy": "Position-specific one-hot material/PAD input; MLP encoder/head, three 256-wide layers, 1024 latent features; four-coordinate zero-initialized search-context projection",
+        "policy_length_prior": "Uniform 1..20 layers before learned logits; EOS included in trajectory probability",
+        "policy_optimizer": {"name": "Adam", "lr": .0001, "imitation_weight": .1, "entropy_weight": .001},
+        "reward": "Regional gain in exp(-loss/0.05) + 0.1*exp(-loss/0.05)/sqrt(1+previous regional visits)",
+        "descriptor": ["layer count", "distinct material count"], "archive_capacity": 2000,
+        "parent_selection": "Region weight (1+committed visits)^(-1/2), uniform parent within region",
+        "mutation": "Uniform over all valid single material replacements, insertions, and deletions; initial numerical thicknesses reset to 100 nm",
+        "imitation": "Up to 16 uniformly sampled members of the best 30 archive sequences; ordered variable-length likelihood",
+        "refinement_optimizer": {"name": "projected AdaGrad", "lr": .1, "normalized_thickness": "d_nm/100"},
+        "accounting": "Every full spectrum attempt, including refinement initial/final iterates and LLM probes; no cache; backward time also reported through elapsed/CPU time",
+        "endpoint": "Stop before an incomplete four-start job; unused allowance is reported",
+        "concurrency": concurrency, "cpu_threads_per_run": 1,
+        "material_convention": "Original OptoGPT wl column, including disclosed TiO2 ambiguity",
+        "target_sha256": hashlib.sha256((output / "target.npy").read_bytes()).hexdigest(),
+        "transport_file": str(transport), "transport_sha256": hashlib.sha256(transport.read_bytes()).hexdigest(),
+        "source_snapshot": "source/Opto", "status": "prepared",
+    }
+    write_json(output / "protocol.json", protocol)
+    # Render actual initial prompt/workspace contents for inspection, no API call.
+    preview = output / "prompt_preview"
+    files = workspace_files(target, [])
+    files.update({"SYSTEM_PROMPT.md": prompts.SYSTEM, "TASK.md": prompts.task_description(kind),
+                  "INITIAL_REQUEST.txt": prompts.INITIAL, "FOLLOWUP_REQUEST.txt": prompts.FOLLOWUP,
+                  "WRITER_REQUEST.txt": prompts.WRITER})
+    for name, content in files.items():
+        path = preview / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, str):
+            path.write_text(content + "\n")
+        else:
+            write_json(path, content)
+    write_json(output / "progress.json", {"status": "prepared", "completed": 0, "total": len(seeds)*len(methods)})
+    return protocol
+
+
+def run(output, method, seed, *, live=False, dsh_home=DEFAULT_DSH_HOME):
+    output = Path(output).resolve()
+    config = json.loads((output / "protocol.json").read_text())
+    if method not in config["methods"] or seed not in config["seeds"]:
+        raise ValueError("Run not included in frozen protocol")
+    insertion, return_channel = CHANNELS.get(method, (False, False))
+    if method in CHANNELS and not live:
+        raise ValueError("LLM-enabled runs require --live")
+    path = output / "runs" / f"{method}-seed-{seed:03d}"
+    path.mkdir(exist_ok=False)
+    torch.set_num_threads(1)
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    # LLM-driven refinement must not consume the numerical random stream.
+    llm_rng = np.random.default_rng(np.random.SeedSequence([seed, 741]))
+    target = np.load(output / "target.npy")
+    meter = MeteredSimulator(path, target, config["evaluation_budget"])
+    archive = Archive()
+    policy = StructuralPolicy() if method != "random" else None
+    client = None
+    if method in CHANNELS:
+        client = OpticalHarnessClient(workspace_root=path / "workspaces", dsh_home=dsh_home,
+                    timeout_seconds=config["role_timeout_seconds"], global_concurrency=config["concurrency"],
+                    workspace_only_tools=config.get("workspace_only_tools", False))
+    designs = (path / "designs.jsonl").open("w", buffering=1)
+    cohorts = (path / "cohorts.jsonl").open("w", buffering=1)
+    own_history, requests = [], []
+    begun, cpu = time.monotonic(), time.process_time()
+    cohort = 0
+    failures = []
+
+    def progress(status="running", stage="numerical"):
+        write_json(path / "progress.json", {"status": status, "stage": stage, "method": method, "seed": seed,
+            "evaluations": meter.used, "budget": meter.budget, "best_loss": meter.best["loss"] if meter.best else None,
+            "cohorts": cohort, "requests_completed": len(requests), "elapsed_seconds": time.monotonic()-begun,
+            "updated_at_utc": datetime.now(timezone.utc).isoformat()})
+
+    def commit(record):
+        reward = archive.add(record)
+        designs.write(json.dumps({**record, "reward": reward, "cohort": cohort}) + "\n")
+        return reward
+
+    try:
+        progress()
+        cost = 4 * (config["refinement_updates"] + 1)
+        for phase in range(3):
+            if client is not None:
+                progress(stage=f"llm_round_{phase+1}")
+                info = {"round": phase+1, "evaluation_at_start": meter.used, "started_at_utc": datetime.now(timezone.utc).isoformat()}
+                started = time.monotonic()
+                try:
+                    expose = return_channel and phase > 0
+                    candidates, probes, workspace = run_round(client, meter, target=target, task_kind=config["task_kind"],
+                        initial=phase == 0, own_history=own_history,
+                        numerical_records=archive.ranked() if expose else None,
+                        numerical_state={"cohort": cohort, "archive_size": len(archive.entries),
+                            "descriptor": config["descriptor"], "visited_regions": len(archive.visits),
+                            "context_vector": archive.context(meter.used, meter.budget),
+                            "charged_evaluations": meter.used, "evaluation_ceiling": meter.budget,
+                            "imitation_pool_limit": 30, "imitation_minibatch_limit": 16,
+                            "imitation_objective_weight": .1} if expose else None)
+                    own_history.extend(probes)
+                    info.update(status="completed", accepted=len(candidates), workspace=workspace)
+                except Exception as exc:
+                    info.update(status="failed", error=f"{type(exc).__name__}: {exc}", accepted=0)
+                    candidates = []
+                    if client.last_workspace:
+                        workspace = client.last_workspace.path
+                        info["workspace"] = str(workspace)
+                        probe_file = workspace / "exploratory_evaluations.json"
+                        if probe_file.exists():
+                            own_history.extend(json.loads(probe_file.read_text()))
+                info["waiting_seconds"] = time.monotonic() - started
+                direct = []
+                for candidate in candidates:
+                    try:
+                        record = meter.score(candidate, "llm_direct")
+                        own_history.append(record)
+                        direct.append(record)
+                    except Exception as exc:
+                        failures.append({"stage": "llm_direct", "error": str(exc)})
+                if insertion:
+                    for record in direct:
+                        # Submitted candidates enter the live numerical archive;
+                        # subsequent refinement can improve this parameterization.
+                        commit(record)
+                        if meter.remaining >= cost:
+                            refined = meter.refine(record["materials"], llm_rng, steps=config["refinement_updates"],
+                                first_nm=record["thickness_nm"], source="llm_refined")
+                            commit(refined)
+                info["evaluation_after_insertion"] = meter.used
+                requests.append(info)
+                write_json(path / "requests.json", requests)
+                write_json(path / "llm_history.json", own_history)
+            boundary = config["evaluation_budget"] * (phase+1) // 3
+            while boundary - meter.used >= cost:
+                count = min(config["cohort_size"], (boundary - meter.used) // cost)
+                context = archive.context(meter.used, meter.budget)
+                if policy is None:
+                    proposed = [(random_sequence(rng), "random") for _ in range(count)]
+                else:
+                    nrl = min(4, count)
+                    proposed = [(s, "rl") for s in policy.sample(nrl, context)]
+                    for i in range(nrl, count):
+                        if i < 6 and archive.entries:
+                            proposed.append((mutate(archive.parent(rng), rng), "ga"))
+                        else:
+                            proposed.append((random_sequence(rng), "random"))
+                rewards, rl_sequences, rl_rewards = [], [], []
+                for materials, source in proposed:
+                    try:
+                        record = meter.refine(materials, rng, steps=config["refinement_updates"], source=source)
+                        reward = commit(record)
+                    except Exception as exc:
+                        failures.append({"stage": "numerical_refinement", "source": source,
+                                         "materials": materials, "error": f"{type(exc).__name__}: {exc}"})
+                        reward = 0.
+                    rewards.append(reward)
+                    if source == "rl":
+                        rl_sequences.append(materials)
+                        rl_rewards.append(reward)
+                    progress()
+                metrics = {}
+                if policy is not None:
+                    top = archive.ranked(30)
+                    elite_indices = rng.choice(len(top), min(16, len(top)), replace=False) if top else []
+                    metrics = policy.update(rl_sequences, rl_rewards, context, [top[i] for i in elite_indices])
+                cohort += 1
+                cohorts.write(json.dumps({"cohort": cohort, "evaluation": meter.used, "context": context,
+                    "rewards": rewards, "metrics": metrics, "archive_size": len(archive.entries)}) + "\n")
+                progress()
+        status = "completed" if not failures and all(r["status"] == "completed" for r in requests) else "completed_with_errors"
+        summary = {"status": status, "method": method, "seed": seed, "charged_evaluations": meter.used,
+            "channels": {"insertion": insertion, "return": return_channel},
+            "unused_allowance": meter.remaining, "source_counts": dict(meter.source_counts), "cohorts": cohort,
+            "elapsed_seconds": time.monotonic()-begun, "main_process_cpu_seconds": time.process_time()-cpu,
+            "llm_waiting_seconds": sum(r["waiting_seconds"] for r in requests),
+            "best": meter.best, "archive_size": len(archive.entries), "failures": failures,
+            "requests": requests, "qualification_threshold_used_for_reporting": None}
+        write_json(path / "summary.json", summary)
+        write_json(path / "archive.json", archive.ranked(len(archive.entries)))
+        if policy:
+            torch.save({"model": policy.state_dict(), "optimizer": policy.optimizer.state_dict(), "baseline": policy.baseline}, path / "policy.pt")
+        progress(status=status, stage="finished")
+        return summary
+    except BaseException as exc:
+        write_json(path / "failure.json", {"error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()})
+        progress(status="failed", stage="failed")
+        raise
+    finally:
+        designs.close()
+        cohorts.close()
+        meter.close()
+
+
+def campaign(output, *, live=False, dsh_home=DEFAULT_DSH_HOME):
+    output = Path(output).resolve()
+    config = json.loads((output / "protocol.json").read_text())
+    if not live:
+        raise ValueError("The prepared pilot contains LLM runs; launch with --live")
+    # Refuse a changed snapshot; do not mutate a prepared scientific protocol.
+    for name, expected in json.loads((output / "source_sha256.json").read_text()).items():
+        if hashlib.sha256((output / "source" / "Opto" / name).read_bytes()).hexdigest() != expected:
+            raise ValueError(f"Source snapshot changed: {name}")
+    tasks = [(m, seed) for m in config["methods"] for seed in config["seeds"]]
+    env = dict(os.environ)
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    repo = str(Path(__import__("RL4CRN").__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = repo + os.pathsep + env.get("PYTHONPATH", "")
+    completed = 0
+    outcomes = []
+    started = time.monotonic()
+    def launch(task):
+        method, seed = task
+        path = output / "runs" / f"{method}-seed-{seed:03d}"
+        if path.exists():
+            if (path / "summary.json").exists():
+                return {"method": method, "seed": seed, "returncode": 0, "existing": True}
+            return {"method": method, "seed": seed, "returncode": -1, "error": "Incomplete run already exists; explicit investigation required"}
+        command = [sys.executable, "-m", "Opto.benchmark", "run", "--output", str(output),
+                   "--method", method, "--seed", str(seed), "--dsh-home", str(dsh_home), "--live"]
+        with (output / f"{method}-seed-{seed:03d}.log").open("w") as log:
+            result = subprocess.run(command, cwd=output / "source", env=env, stdout=log, stderr=subprocess.STDOUT)
+        status = json.loads((path / "summary.json").read_text())["status"] if (path / "summary.json").exists() else "failed"
+        return {"method": method, "seed": seed, "returncode": result.returncode, "status": status}
+    def save(status):
+        write_json(output / "progress.json", {"status": status, "pid": os.getpid(), "completed": completed,
+            "total": len(tasks), "elapsed_seconds": time.monotonic()-started, "outcomes": outcomes,
+            "updated_at_utc": datetime.now(timezone.utc).isoformat()})
+    save("running")
+    with ThreadPoolExecutor(max_workers=config["concurrency"]) as pool:
+        pending = [pool.submit(launch, task) for task in tasks]
+        for future in as_completed(pending):
+            outcomes.append(future.result())
+            completed += 1
+            save("running")
+            analyze(output)
+    save("completed" if all(r["returncode"] == 0 and r.get("status", "completed") == "completed" for r in outcomes) else "completed_with_errors")
+    analyze(output)
+
+
+def analyze(output):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    output = Path(output).resolve()
+    config = json.loads((output / "protocol.json").read_text())
+    target = np.load(output / "target.npy")
+    groups = {}
+    endpoints = []
+    for method in METHODS:
+        curves = []
+        for seed in config["seeds"]:
+            run_path = output / "runs" / f"{method}-seed-{seed:03d}"
+            if not (run_path / "improvements.jsonl").exists():
+                continue
+            rows = []
+            for line in (run_path / "improvements.jsonl").read_text().splitlines():
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    pass
+            if not rows:
+                continue
+            state = json.loads((run_path / "progress.json").read_text())
+            curves.append((rows, state))
+            endpoints.append({"method": method, "seed": seed, "status": state["status"],
+                              "evaluations": state["evaluations"], "best_loss": rows[-1]["loss"]})
+        groups[method] = curves
+    if not endpoints:
+        return
+    analysis = output / "analysis"
+    analysis.mkdir(exist_ok=True)
+    write_json(analysis / "endpoints.json", endpoints)
+    (analysis / "endpoints.csv").write_text(csv_text(["method", "seed", "status", "evaluations", "best_loss"],
+        [[e[k] for k in ("method", "seed", "status", "evaluations", "best_loss")] for e in endpoints]))
+    colors = {"full": "#7b3294", "independent": "#e08214", "numerical": "#008837", "random": "#555555"}
+    plt.rcParams.update({"font.size": 9, "pdf.fonttype": 42, "axes.spines.top": False, "axes.spines.right": False})
+    fig, axes = plt.subplots(1, 3, figsize=(11, 3.3), layout="constrained")
+    axes[1].plot(WAVELENGTHS_NM, target[0, :71], "k--", label="Target")
+    axes[2].plot(WAVELENGTHS_NM, target[0, 71:], "k--", label="Target")
+    for method, curves in groups.items():
+        if not curves:
+            continue
+        end = min(state["evaluations"] for _, state in curves)
+        start = max(rows[0]["evaluation"] for rows, _ in curves)
+        if end >= start:
+            grid = np.unique(np.r_[np.linspace(start, end, 201).astype(int), end])
+            values = []
+            for rows, _ in curves:
+                ix = np.searchsorted([r["evaluation"] for r in rows], grid, side="right") - 1
+                values.append(np.array([r["loss"] for r in rows])[ix])
+            lo, med, hi = np.quantile(values, [.25, .5, .75], axis=0)
+            axes[0].step(grid, med, where="post", color=colors[method], label=f"{LABELS[method]} (n={len(curves)})")
+            axes[0].fill_between(grid, lo, hi, step="post", color=colors[method], alpha=.15)
+        best = min((rows[-1] for rows, _ in curves), key=lambda r: r["loss"])
+        axes[1].plot(WAVELENGTHS_NM, best["R"][0], color=colors[method])
+        axes[2].plot(WAVELENGTHS_NM, best["T"][0], color=colors[method])
+    axes[0].set(xlabel="Charged spectrum evaluations", ylabel="Best spectral MAE", yscale="log", title="A  Pilot convergence")
+    axes[0].legend(fontsize=7)
+    axes[1].set(xlabel="Wavelength (nm)", ylabel="Reflection", title="B  Best observed designs")
+    axes[2].set(xlabel="Wavelength (nm)", ylabel="Transmission", title="C  Best observed designs")
+    done = sum(e["status"].startswith("completed") for e in endpoints)
+    fig.suptitle(f"Opto pilot — {done}/{len(config['seeds'])*4} runs complete; medians and empirical IQR", fontsize=10)
+    for extension in ("pdf", "png"):
+        fig.savefig(analysis / f"pilot_results.{extension}", dpi=180)
+    plt.close(fig)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("prepare", "campaign", "run", "analyze"))
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--method", choices=tuple(dict.fromkeys((*METHODS, *CHANNELS))), default="numerical")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--live", action="store_true")
+    parser.add_argument("--dsh-home", type=Path, default=DEFAULT_DSH_HOME)
+    parser.add_argument("--budget", type=int, default=50000)
+    parser.add_argument("--steps", type=int, default=100)
+    parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
+    args = parser.parse_args()
+    torch.set_num_threads(1)
+    if args.action == "prepare":
+        prepare(args.output, budget=args.budget, steps=args.steps, seeds=args.seeds)
+    elif args.action == "run":
+        run(args.output, args.method, args.seed, live=args.live, dsh_home=args.dsh_home)
+    elif args.action == "campaign":
+        campaign(args.output, live=args.live, dsh_home=args.dsh_home)
+    else:
+        analyze(args.output)
+        from .usage import campaign_usage
+        campaign_usage(args.output, args.dsh_home)
+
+
+if __name__ == "__main__":
+    main()

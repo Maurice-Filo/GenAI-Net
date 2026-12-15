@@ -1,0 +1,29 @@
+"""Directional channel gates on the frozen immediate-refinement Logic method.
+
+Keep all fitting, rewards, own-history feedback, and scheduling inherited from
+the running two-arm implementation. The inherited communication_mode controls
+archive admission (full/none); channel_mode records the actual directional arm.
+"""
+
+from comparisons.search_exploration.logic_immediate import LogicImmediateTrainer
+
+
+CHANNELS = {"llm-to-rl": (True, False), "rl-to-llm": (False, True)}
+
+
+class DirectionalLogicImmediateTrainer(LogicImmediateTrainer):
+    method_name = "logic-immediate-julia-refined-feedback-directional-v1"
+
+    def __init__(self, *args, communication_mode, **kwargs):
+        if communication_mode not in CHANNELS:
+            raise ValueError("Expected insertion-only or return-only communication")
+        self.channel_mode = communication_mode
+        insertion, _ = CHANNELS[communication_mode]
+        # The frozen parent uses this field only to gate numerical admission/EIL.
+        # The return channel is independently set by configure_llm_graph below.
+        super().__init__(*args, communication_mode="full" if insertion else "none", **kwargs)
+
+    def configure_llm_graph(self, graph, **kwargs):
+        insertion, returned_evidence = CHANNELS[self.channel_mode]
+        kwargs.update(add_to_hall_of_fame=insertion, cross_communication=returned_evidence)
+        return super().configure_llm_graph(graph, **kwargs)

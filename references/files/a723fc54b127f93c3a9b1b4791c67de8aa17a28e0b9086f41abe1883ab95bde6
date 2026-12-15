@@ -1,0 +1,275 @@
+"""Optical workspace adapter over the existing DeepSeek Harness transport.
+
+No CRN prompt, CRN JSON normalization, rate clamping, or reaction-set sorting
+is used. Credentials stay in the existing Harness home.
+"""
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import csv
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import threading
+import time
+from uuid import uuid4
+
+from RL4CRN.llm.harness_client import HarnessLLMClient, HarnessRunWorkspace, HarnessResponseError
+
+from . import prompts
+from .contracts import OUTPUT_GUIDE, validate_payload, validate_candidate
+from .materials import MATERIALS, SUBSTRATE, WAVELENGTHS_NM, refractive_index
+from .search import write_json
+
+
+def csv_text(header, rows):
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(header)
+    writer.writerows(rows)
+    return out.getvalue()
+
+
+def context_record(record, target):
+    import numpy as np
+    out = {k: record[k] for k in ("materials", "thickness_nm", "loss", "R", "T", "source", "evaluation") if k in record}
+    out["R_residual"] = (np.asarray(record["R"]) - target[:, :71]).tolist()
+    out["T_residual"] = (np.asarray(record["T"]) - target[:, 71:]).tolist()
+    return out
+
+
+def workspace_files(target, own_history, numerical_records=None, numerical_state=None):
+    """No branch name, seed, reference structure, or target generator enters here."""
+    nk_rows = []
+    for name in (*MATERIALS, SUBSTRATE):
+        for wavelength, index in zip(WAVELENGTHS_NM, refractive_index(name, WAVELENGTHS_NM)):
+            nk_rows.append([name, wavelength, float(index.real), float(index.imag)])
+    files = {
+        "TARGET.csv": csv_text(["wavelength_nm", "R_target", "T_target"],
+                               zip(WAVELENGTHS_NM, target[0, :71], target[0, 71:])),
+        "MATERIALS/catalog.json": {"selectable": list(MATERIALS), "fixed_substrate": SUBSTRATE,
+                                   "nk_file": "MATERIALS/nk.csv", "convention": "n+i*k"},
+        "MATERIALS/nk.csv": csv_text(["material", "wavelength_nm", "n", "k"], nk_rows),
+        "CONTEXT/LLM_HISTORY.json": {"evaluations": [context_record(r, target) for r in own_history]},
+        "OUTPUT_GUIDE.json": OUTPUT_GUIDE,
+        "EVALUATOR_GUIDE.md": prompts.EVALUATOR_GUIDE,
+        "RUN_LIMITS.json": {"candidates_requested": 10, "maximum_exploratory_candidates": 3,
+                            "workspace_tool_call_limit_per_stage": 24,
+                            "exploratory_refinement": False},
+        "REASONING_NOTES.md": "Record concise scientific motivations and observed evidence, not private chain-of-thought.",
+    }
+    context = ["CONTEXT/LLM_HISTORY.json"]
+    if numerical_records is not None:
+        files["CONTEXT/NUMERICAL_ARCHIVE.json"] = {"entries": [context_record(r, target) for r in numerical_records]}
+        files["CONTEXT/NUMERICAL_STATE.json"] = numerical_state
+        context += ["CONTEXT/NUMERICAL_ARCHIVE.json", "CONTEXT/NUMERICAL_STATE.json"]
+    files["CONTEXT/INDEX.json"] = {"files": context,
+        "note": "Only the evidence listed here is available for this request."}
+    return files
+
+
+class OpticalHarnessClient(HarnessLLMClient):
+    def __init__(self, *, workspace_only_tools=False, **kwargs):
+        self.workspace_only_tools = workspace_only_tools
+        super().__init__(system_prompt=prompts.SYSTEM, candidate_validation_policy="independent-members", **kwargs)
+
+    def _profile_patch_text(self):
+        patch = super()._profile_patch_text()
+        if self.workspace_only_tools:
+            plugin = Path(__file__).with_name("workspace_tools.mjs")
+            # Context comes exclusively from this request's explicit files.
+            # Do not auto-load instructions/skills from parents or the user home.
+            patch += ("- id: agent-instructions\n  disabled: true\n"
+                      "- id: skill-filesystem\n  disabled: true\n"
+                      "- id: session-title-llm\n  disabled: true\n"
+                      "- insert:\n    - id: optical-workspace-tools\n"
+                      f"      name: {json.dumps(plugin.as_uri())}\n"
+                      "      inject: [tools]\n")
+        return patch
+
+    def _create_workspace(self, *, task_description, contract, workspace_files, label):
+        self.workspace_root.mkdir(parents=True, exist_ok=True)
+        path = self.workspace_root / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:12])
+        path.mkdir()
+        (path / "calls").mkdir()
+        files = {"SYSTEM_PROMPT.md": self.system_prompt, "TASK.md": task_description,
+                 "harness.patch.yml": self._profile_patch_text(), **workspace_files}
+        for name, value in files.items():
+            relative = Path(name)
+            if relative.is_absolute() or ".." in relative.parts:
+                raise ValueError("Unsafe workspace filename")
+            destination = path / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(value, str):
+                destination.write_text(value.rstrip() + "\n")
+            else:
+                write_json(destination, value)
+        manifest = {"protocol": "opto-decider-writer-v1", "provider": self.provider, "model_called": self.model,
+                    "workspace_only_tools": self.workspace_only_tools,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "workspace_file_sha256": {name: hashlib.sha256((path / name).read_bytes()).hexdigest() for name in files},
+                    "credentials_copied": False}
+        write_json(path / "run_manifest.json", manifest)
+        self._initialize_git(path)
+        return HarnessRunWorkspace(path, task_description, contract)
+
+    def _invoke(self, prompt, *, generation_config=None, response_kind):
+        from .spend_guard import check, SpendingStopped
+        check()
+        workspace = self.active_workspace
+        if workspace is None:
+            raise RuntimeError("An optical request workspace is required")
+        call = workspace.next_call_dir()
+        request = call / "request.md"
+        request.write_text(prompt.rstrip() + "\n")
+        role = {"text": "Decider", "json": "Writer"}[response_kind]
+        task = prompts.bot_task(role, str(request.relative_to(workspace.path)))
+        (call / "bot_task.txt").write_text(task + "\n")
+        started = time.monotonic()
+        previous_routes = set(workspace.path.glob("model-route-*.json"))
+        with self._global_request_slot() as slot:
+            check()
+            profile = self._worker_profile_name(slot)
+            command = [*self.command, "--patch", str(workspace.path / "harness.patch.yml"), "--profile", profile, task]
+            queued = time.monotonic() - started
+            # Process groups ensure a timed-out request cannot continue spending
+            # through an orphaned headless provider process.
+            process = subprocess.Popen(command, cwd=workspace.path, env=self._child_environment(),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+            timed_out = False
+            guard_stopped = False
+            try:
+                deadline = time.monotonic() + self.timeout_seconds
+                while True:
+                    check()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, self.timeout_seconds)
+                    try:
+                        stdout, stderr = process.communicate(timeout=min(5, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        if time.monotonic() >= deadline:
+                            raise
+            except SpendingStopped:
+                guard_stopped = True
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    stdout, stderr = process.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    stdout, stderr = process.communicate()
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    stdout, stderr = process.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    stdout, stderr = process.communicate()
+            except BaseException:
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.communicate()
+                raise
+        (call / "stdout.txt").write_text(stdout)
+        (call / "stderr.txt").write_text(stderr)
+        write_json(call / "process.json", {"role": role, "provider": self.provider, "model_called": self.model,
+            "started_at": datetime.now(timezone.utc).isoformat(), "duration_seconds": time.monotonic() - started,
+            "queue_seconds": queued, "returncode": process.returncode, "timeout": timed_out,
+            "spending_guard_stopped": guard_stopped, "slot": slot})
+        from .usage import collect_usage
+        route_files = set(workspace.path.glob("model-route-*.json")) - previous_routes
+        session_ids = [p.stem.removeprefix("model-route-") for p in route_files]
+        write_json(call / "usage.json", collect_usage(self.dsh_home, workspace.path, session_ids))
+        if guard_stopped:
+            raise SpendingStopped("Stopped active optical request at campaign spending/time limit")
+        if timed_out:
+            raise TimeoutError(f"Optical {role} stage exceeded {self.timeout_seconds}s")
+        if process.returncode:
+            raise RuntimeError(f"Optical {role} stage failed; see {call / 'stderr.txt'}")
+        artifact = workspace.path / ("DECIDER_DESIGNS.md" if response_kind == "text" else "FINAL_RESPONSE.json")
+        # The approved protocol's explicit handoff is authoritative; stdout is
+        # retained verbatim and used only when the handoff was not written.
+        response = artifact.read_text() if artifact.is_file() else stdout
+        if not response.strip():
+            raise HarnessResponseError("Empty optical response")
+        return response.strip()
+
+    def generate_json(self, prompt, **kwargs):
+        raw = self._invoke(prompt, response_kind="json", **kwargs)
+        payload = json.loads(raw)
+        accepted, rejected = validate_payload(payload)
+        write_json(self.active_workspace.path / "response_member_validation.json",
+                   {"accepted": len(accepted), "rejected": rejected})
+        return {"candidates": accepted}
+
+
+class EvaluationQueue:
+    """Serve only supplied-thickness evaluations, three candidates per round."""
+    def __init__(self, workspace, meter):
+        self.workspace, self.meter = Path(workspace), meter
+        self.records = []
+        self.errors = []
+        self.attempts = 0
+        self.stop = threading.Event()
+
+    def __enter__(self):
+        self.queue = self.workspace / "tool-requests"
+        self.queue.mkdir(exist_ok=True)
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+        return self
+
+    def serve(self):
+        while not self.stop.is_set():
+            for request in sorted(self.queue.glob("*.request.json")):
+                if request.is_symlink():
+                    continue
+                response = request.with_name(request.name.replace(".request.json", ".response.json"))
+                if response.exists():
+                    continue
+                try:
+                    payload = json.loads(request.read_text())
+                except (json.JSONDecodeError, OSError):
+                    continue
+                results = []
+                candidates = payload.get("candidates", []) if isinstance(payload, dict) else []
+                if not isinstance(candidates, list):
+                    candidates = []
+                for candidate in candidates[:10]:
+                    try:
+                        candidate = validate_candidate(candidate)
+                        if self.attempts >= 3:
+                            raise ValueError("Exploratory evaluation limit reached")
+                        self.attempts += 1
+                        record = self.meter.score(candidate, "llm_probe")
+                        self.records.append(record)
+                        results.append({"valid": True, **context_record(record, self.meter.target.numpy())})
+                    except Exception as exc:
+                        results.append({"valid": False, "error": f"{type(exc).__name__}: {exc}"})
+                write_json(response, {"evaluations": results, "attempted": self.attempts, "maximum": 3})
+            self.stop.wait(.05)
+
+    def __exit__(self, *_):
+        self.stop.set()
+        self.thread.join()
+        write_json(self.workspace / "exploratory_evaluations.json", self.records)
+
+
+def run_round(client, meter, *, target, task_kind, initial, own_history,
+              numerical_records=None, numerical_state=None):
+    files = workspace_files(target, own_history, numerical_records, numerical_state)
+    with client.run(task_description=prompts.task_description(task_kind), workspace_files=files, label="opto") as workspace:
+        with EvaluationQueue(workspace.path, meter) as queue:
+            decision = client.generate_text(prompts.INITIAL if initial else prompts.FOLLOWUP)
+        (workspace.path / "DECIDER_DESIGNS.md").write_text(decision + "\n")
+        # Queue is closed before Writer; it only encodes existing decisions.
+        payload = client.generate_json(prompts.WRITER)
+        return payload["candidates"], queue.records, str(workspace.path)

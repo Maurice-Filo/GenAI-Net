@@ -1,0 +1,206 @@
+"""Isolated no-LLM RPA experiment: four-start fitting precedes every RL reward.
+
+The production search/fitting modules are imported, never modified. GA/random
+proposals retain their ordinary evaluation and selective background refinement.
+"""
+
+import argparse
+from dataclasses import asdict
+import fcntl
+import json
+import os
+from pathlib import Path
+import time
+
+import numpy as np
+
+from RL4CRN.search_exploration.config import ExplorationConfig
+from RL4CRN.search_exploration.engine import atomic_json
+from RL4CRN.search_exploration.evaluation import build, EvaluationService
+from RL4CRN.search_exploration.session import build_session
+from RL4CRN.search_exploration.store import fingerprint
+from RL4CRN.search_streams.julia_adapter import task_experiment
+from RL4CRN.search_streams.julia_stream import (
+    JuliaRecipe, JuliaStreamTrainer,
+)
+from RL4CRN.search_streams.store import CompactStore
+from comparisons.search_exploration.rpa_julia_only import (
+    JuliaRecords, JuliaDirectPool, JuliaImmediatePool, JuliaBackgroundPool,
+)
+
+
+def four_starts(rates, seed, bounds=(.001, 100.)):
+    rng = np.random.default_rng(seed)
+    rates = np.asarray(rates, dtype=float)
+    vectors = [rates, rates * np.exp(rng.normal(0, .5, len(rates)))]
+    vectors += [np.exp(rng.uniform(*np.log(bounds), size=len(rates))) for _ in range(2)]
+    # Deliberately do not deduplicate: all four starts are independently run.
+    return [np.clip(vector, *bounds).tolist() for vector in vectors]
+
+
+def fit_four(worker, library, experiment, candidate, seed, per_start=24,
+             bounds=(.001, 100.), on_result=None):
+    pairs = sorted(zip(candidate["reaction_ids"], candidate["rates"]))
+    ids, rates = map(list, zip(*pairs))
+    model = worker.prepare(library.select(ids), experiment)
+    results = []
+    for index, start in enumerate(four_starts(rates, seed, bounds)):
+        result = worker.optimize(model, [start], method="adagrad", steps=per_start,
+            learning_rate=.1, bounds=bounds, step_policy="feasible", max_backtracks=8,
+            evaluation_limit=per_start, timeout=None)["results"][0]
+        if not 0 <= result["evaluations"] <= per_start:
+            raise RuntimeError("Per-start evaluation budget was exceeded")
+        item = {"index": index, "initial_rates": start,
+            **{key: result.get(key) for key in ("status", "error", "evaluations", "scenario_solves",
+                "best_loss", "best_rates", "history")},
+            "accepted_steps": result.get("state", {}).get("step", 0)}
+        results.append(item)
+        if on_result:
+            on_result(item)
+    valid = [r for r in results if r["best_rates"] is not None and r["best_loss"] is not None
+             and np.isfinite(r["best_loss"])]
+    best = min(valid, key=lambda r: (r["best_loss"], r["index"])) if valid else None
+    return {"reaction_ids": ids, "starts": results, "best": best,
+        "evaluations": sum(r["evaluations"] for r in results),
+        "scenario_solves": sum(r["scenario_solves"] or 0 for r in results)}
+
+
+class ImmediateTrainer(JuliaStreamTrainer):
+    method_name = "rpa-immediate-four-start-adagrad-v1"
+
+    def _record(self, record, source, proposal_id):
+        if source == "rl" and record.get("stream") == "search":
+            if not record.get("immediate_fitted") or record.get("immediate_start_count") != 4:
+                raise RuntimeError("Attempted to reward a policy proposal before four-start fitting")
+            record = {**record, "parameter_operator": "immediate_four_start_adagrad"}
+        gain, novelty = super()._record(record, source, proposal_id)
+        if source == "rl" and record.get("stream") == "search":
+            self.store.event("immediate_reward", {"proposal_id": proposal_id,
+                "candidate_hash": record["candidate_hash"], "loss": record["loss"],
+                "reward": gain + self.config.novelty_weight * novelty, "epoch": self.state.epoch})
+        return gain, novelty
+
+    def _schedule(self, records):
+        return super()._schedule([r for r in records if r["source"] != "rl"])
+
+    def step_epoch(self):
+        super().step_epoch()
+        counts = self.store.counters()
+        expected = counts.get("proposals/rl", 0)
+        if (counts.get("immediate/proposals_completed", 0) != expected
+                or counts.get("immediate/starts", 0) != 4 * expected):
+            raise RuntimeError("Policy update/fitting coverage audit failed")
+        if counts.get("evaluations/llm", 0):
+            raise RuntimeError("Unexpected LLM evaluation in isolated numerical experiment")
+        self.store.event("immediate_policy_update", {"epoch": self.state.epoch,
+            "rl_proposals_total": expected, "starts_total": 4 * expected,
+            "policy_samples": self.last_metrics.get("Policy/rl_samples")})
+
+    def metrics(self, *args, **kwargs):
+        result = super().metrics(*args, **kwargs)
+        result["Immediate/worker_seconds"] = self.search_pool.fit_seconds
+        return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--task-config", type=Path, required=True)
+    parser.add_argument("--exploration-config", type=Path, required=True)
+    parser.add_argument("--julia-project", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--immediate-workers", type=int, default=6)
+    parser.add_argument("--search-workers", type=int, default=6)
+    parser.add_argument("--background-workers", type=int, default=2)
+    parser.add_argument("--per-start", type=int, default=24)
+    args = parser.parse_args()
+    if min(args.immediate_workers, args.search_workers, args.background_workers,
+           args.per_start) < 1:
+        parser.error("Worker counts and per-start budget must be positive")
+    cfg = ExplorationConfig(**json.loads(args.exploration_config.read_text()))
+    task_config = json.loads(args.task_config.read_text())
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    run_lock = (output / "run.lock").open("a")
+    fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    pools, trainer, store = [], None, None
+    began = time.monotonic()
+    try:
+        evaluator, task, session_cfg = build("rpa", task_config, cfg.rate_min, cfg.rate_max)
+        library, experiment = task_experiment(evaluator, task)
+        recipe = JuliaRecipe(loss_disagreement_policy="warn")
+        science = {"schema": "rpa-immediate-four-start-adagrad-v1", "task": "rpa",
+            "config": cfg.to_dict(), "task_config": task_config, "harness": False, "model": None,
+            "immediate_sources": ["rl"], "starts": 4, "evaluations_per_start": args.per_start,
+            "learning_rate_adagrad": .1, "policy_embedding_size": 1024,
+            "loss_authority": "julia", "python_evaluator_calls": 0, "cross_evaluator_matching": False,
+            "background_sources": ["ga", "random"], "background_recipe": asdict(recipe),
+            "immediate_workers": args.immediate_workers, "search_workers": args.search_workers,
+            "background_workers": args.background_workers,
+            "immediate_fit_cache": False, "scientific_timeouts": None,
+            "policy_update": "once per cohort, after all fitted RL rewards",
+            "all_starts_failed": "fixed 10000 loss penalty, invalid simulation, no Python fallback",
+            "budget_unit": "one Julia joint loss/gradient evaluation over task scenarios",
+            "context_budget_fraction": "actual charged calls / enlarged campaign allowance",
+            "restart": "no automatic retry; preserve failed runs for diagnosis"}
+        identity = fingerprint(science)
+        atomic_json(output / "manifest.json", {**science, "identity": identity})
+        atomic_json(output / "status.json", {"status": "initializing", "epoch": 0})
+        session_cfg.policy.deep_layer_size = 1024
+        session_cfg.train.seed, session_cfg.train.batch_size = cfg.seed, cfg.batch_size
+        session_cfg.train.n_cpus = args.search_workers
+        session_cfg.train.hall_of_fame_size = cfg.compatibility_hof_size
+        session_cfg.train.forbidden_topology_m = 0
+        session = build_session(session_cfg, task, device="cpu", logger=None)
+        def python_evaluation_disabled(*args, **kwargs):
+            raise RuntimeError("Python physical evaluation is disabled in this Julia-only experiment")
+        evaluator.evaluate = python_evaluation_disabled
+        task.compute_reward = python_evaluation_disabled
+        store = CompactStore(output / "exploration.sqlite", cfg.evaluation_budget, identity,
+                             cfg.epochs * cfg.batch_size, wait_timeout=None)
+        records = JuliaRecords(evaluator, store, failure_loss=task.LARGE_NUMBER)
+        direct = JuliaDirectPool(project=args.julia_project, workers=args.search_workers,
+            library=library, experiment=experiment, records=records, output=output)
+        pools.append(direct)
+        immediate = JuliaImmediatePool(direct, project=args.julia_project,
+            workers=args.immediate_workers, library=library, experiment=experiment,
+            store=store, records=records, fit_fn=fit_four, output=output, seed=cfg.seed,
+            per_start=args.per_start, bounds=(cfg.rate_min, cfg.rate_max))
+        pools.append(immediate)
+        background = JuliaBackgroundPool(project=args.julia_project, workers=args.background_workers,
+            library=library, experiment=experiment, store=store, records=records,
+            output=output, bounds=(cfg.rate_min, cfg.rate_max), timeout=None,
+            recipe=recipe, search_pool=direct)
+        pools.append(background)
+        allowed = [r.ID for r in evaluator.library.reactions if r.ID not in evaluator.forbidden_reaction_ids]
+        service = EvaluationService(store, None, allowed, evaluator.max_added_reactions,
+                                    (cfg.rate_min, cfg.rate_max))
+        trainer = ImmediateTrainer(session, evaluator, service, cfg, output,
+            search_pool=immediate, optimization_pool=background,
+            optimization_workers=args.background_workers, queue_capacity=32, optimize_per_epoch=32)
+        trainer.telemetry.evaluation_label = "Julia joint evaluations"
+        while trainer.state.epoch < cfg.epochs:
+            trainer.step_epoch()
+            print(json.dumps({"epoch": trainer.state.epoch, **trainer.last_metrics}), flush=True)
+        trainer.finish()
+        result = {"status": "complete", "epochs": trainer.state.epoch,
+            "elapsed_seconds": time.monotonic() - began, "metrics": trainer.last_metrics,
+            "counters": store.counters(), "python_evaluator_disabled": True,
+            "termination": "epochs_and_background_drained"}
+        atomic_json(output / "completed.json", result)
+        atomic_json(output / "status.json", result)
+    except BaseException as error:
+        atomic_json(output / "failed.json", {"type": type(error).__name__, "message": str(error)})
+        atomic_json(output / "status.json", {"status": "failed", "message": str(error)})
+        raise
+    finally:
+        if trainer:
+            trainer.close_streams()
+            trainer.close_results_database()
+        for pool in reversed(pools):
+            pool.close()
+        if store:
+            store.close()
+
+
+if __name__ == "__main__":
+    main()

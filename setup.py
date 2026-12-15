@@ -1,0 +1,32 @@
+import setuptools
+
+setuptools.setup(
+    name='RL4CRN',
+    version='1.0',
+    description='A package for generating CRNs using different reinforcement learning algorithms.',
+    python_requires='>=3.10',
+    install_requires=[
+        'torch',
+        'gymnasium',
+        'numpy',
+        'pandas',
+        'sympy',
+        'matplotlib',
+        'tqdm',
+        'scipy',
+        'openpyxl',
+        'pytorch_lightning',
+        'comet-ml',
+        'torchrl',
+        'networkx',
+        'seaborn',
+        'joblib',
+        'scikit-learn',
+        'scikit-sundae',
+        'python-louvain',
+        'cloudpickle',
+        'PyYAML>=6.0',
+        'orjson>=3.10',
+    ],
+    packages=setuptools.find_packages(),
+)

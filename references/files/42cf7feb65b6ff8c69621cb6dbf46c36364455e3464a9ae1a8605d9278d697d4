@@ -1,0 +1,40 @@
+"""Account-balance guard for explicitly authorized, bounded optical trials."""
+import json
+import os
+from pathlib import Path
+import time
+import urllib.request
+
+
+class SpendingStopped(RuntimeError):
+    pass
+
+
+def read_balance(dsh_home):
+    import yaml
+    credentials = yaml.safe_load((Path(dsh_home) / ".credentials.yaml").read_text())
+    request = urllib.request.Request("https://api.deepseek.com/user/balance",
+        headers={"Authorization": "Bearer " + credentials["DEEPSEEK_API_KEY"]})
+    with urllib.request.urlopen(request, timeout=15) as response:
+        data = json.load(response)
+    if not data.get("is_available"):
+        raise SpendingStopped("DeepSeek balance is unavailable")
+    balances = data["balance_infos"]
+    if len(balances) != 1:
+        raise SpendingStopped("Expected one account currency")
+    return {"currency": balances[0]["currency"], "balance": float(balances[0]["total_balance"])}
+
+
+def check(path=None, *, now=None):
+    path = path or os.environ.get("OPTO_SPEND_GUARD")
+    if not path:
+        return
+    now = time.time() if now is None else now
+    try:
+        state = json.loads(Path(path).read_text())
+    except Exception as exc:
+        raise SpendingStopped("Cannot read campaign spending guard") from exc
+    if (state.get("status") != "active" or now - state.get("updated_unix", 0) > 90
+            or now >= state.get("deadline_unix", 0)
+            or state.get("observed_spend", float("inf")) >= state.get("stop_at", 0)):
+        raise SpendingStopped("Campaign spending/time guard stopped paid requests")

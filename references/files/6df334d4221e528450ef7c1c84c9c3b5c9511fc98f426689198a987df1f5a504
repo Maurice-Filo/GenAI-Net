@@ -1,0 +1,407 @@
+"""Frozen factorial channel study with bounded paid concurrency and automatic checks."""
+import argparse
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import traceback
+
+import numpy as np
+
+from .benchmark import prepare, CHANNELS, DEFAULT_DSH_HOME
+from .optogpt_baseline import CHECKPOINT_HASH
+from .search import write_json
+from .spend_guard import read_balance
+
+METHODS = ("independent", "insertion", "return", "full", "numerical", "optogpt")
+PAID = METHODS[:4]
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def prepare_study(output, reference, checkpoint_dir, *, seeds=tuple(range(10)),
+                  budget=50000, steps=100, cap=400., stop_at=360., paid_concurrency=10, local_concurrency=10,
+                  reuse_local_from=None):
+    output, reference, checkpoint_dir = map(lambda p: Path(p).resolve(), (output, reference, checkpoint_dir))
+    if len(seeds) < 2 or len(set(seeds)) != len(seeds) or not 0 < stop_at < cap:
+        raise ValueError("Need distinct seeds and a positive spending buffer")
+    if digest(checkpoint_dir / "optogpt.pt") != CHECKPOINT_HASH:
+        raise ValueError("OptoGPT checkpoint differs from the validated release")
+    previous = json.loads((reference / "protocol.json").read_text())
+    output.mkdir(parents=True, exist_ok=False)
+    entries = []
+    for entry in previous["targets"]:
+        prior = Path(entry["path"])
+        if digest(prior / "target.npy") != entry["target_sha256"]:
+            raise ValueError("Prior target changed: " + entry["name"])
+        path = output / "targets" / entry["name"]
+        private = prior / "private_target.json"
+        config = prepare(path, budget=budget, steps=steps, seeds=seeds, kind=entry["kind"],
+                         concurrency=paid_concurrency, target_override=np.load(prior / "target.npy"),
+                         reference_override=json.loads(private.read_text()) if private.exists() else None,
+                         methods=METHODS)
+        config.update(protocol="opto-channel-ablation-run-v1", workspace_only_tools=True,
+                      channels={m: {"insertion": x, "return": y} for m, (x, y) in CHANNELS.items()},
+                      llm_refinement="Insertion-enabled settings: supplied thickness + 3 random starts; otherwise supplied score only",
+                      tool_access="Only read/write/edit/glob/grep; paths confined to the current request workspace; no shell, web or auxiliary agents")
+        write_json(path / "protocol.json", config)
+        if digest(path / "target.npy") != entry["target_sha256"]:
+            raise ValueError("Prepared target differs from original")
+        entries.append({"name": entry["name"], "kind": entry["kind"], "path": str(path),
+                        "target_sha256": entry["target_sha256"], "protocol_sha256": digest(path / "protocol.json")})
+    protocol = {
+        "protocol": "opto-channel-ablation-v1", "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "targets": entries, "seeds": list(seeds), "methods": list(METHODS),
+        "initial_check_seeds": list(seeds[:2]), "total_runs": len(entries)*len(seeds)*len(METHODS),
+        "paid_runs": len(entries)*len(seeds)*len(PAID), "reference_suite": str(reference),
+        "charged_spectrum_allowance": budget, "refinement_updates": steps,
+        "provider": "deepseek-official", "model_called": "deepseek-v4-flash",
+        "rounds": 3, "maximum_candidates_per_round": 10, "maximum_probes_per_round": 3,
+        "workspace_only_tools": True, "prompts": "Unchanged scientific prompts from the small trial; same prompts in every arm",
+        "channels": {m: {"insertion": x, "return": y} for m, (x, y) in CHANNELS.items()},
+        "numerical": "Same RL/GA/random, archive, reward, and immediate four-start refinement as the small trial",
+        "optogpt": "Validated epoch 146; 1 greedy + 122 top-k=10/top-p=.9 samples; best raw first; same 4-start AdaGrad",
+        "checkpoint_dir": str(checkpoint_dir), "checkpoint_sha256": CHECKPOINT_HASH,
+        "paid_concurrency": paid_concurrency, "local_concurrency": local_concurrency, "maximum_seconds": 72*3600,
+        "currency": "CNY", "spend_cap": cap, "stop_paid_at_observed_balance_decrease": stop_at,
+        "in_flight_buffer": cap-stop_at, "minimum_initial_reserve": 2*cap,
+        "spending_rule": "Poll balance every 20 s; stale >90 s blocks paid calls; terminate active paid stages at stop_at; fees may settle after cancellation. No automatic cap increase.",
+        "initial_check": "After the first two seeds across all targets/methods, continue automatically only if execution and channel isolation checks pass. No loss/performance condition.",
+        "schedule": "Seed blocks, shuffled targets and rotated channel order within target; no outcome-driven scheduling",
+        "primary_endpoint": "Best MAE at the smallest actual completed final allowance across all six methods and planned seeds for each target; interim results labeled preliminary",
+        "primary_contrasts": ["full-independent", "full-insertion", "full-return", "full-optogpt"],
+        "primary_statistics": "Two-sided paired sign-flip test of mean loss difference (exact enumeration at n=10); Holm over 24 target/contrast tests; fixed 20,000 paired bootstrap resamples for mean differences",
+        "interaction": "On U=-MAE, U11-U10-U01+U00; six secondary two-sided paired sign-flip tests, Holm within that family",
+        "numerical_contrast": "Full versus numerical: secondary family of six paired sign-flip tests with Holm",
+        "interim_inference": "No p-values until every planned run has completed successfully; descriptive paired results require all six methods for a seed",
+        "qualification": "No universal optical qualification threshold; do not import the CRN threshold",
+        "pilot_separation": "Fresh runs, including seeds 0/1; previous exploratory runs are not pooled into this cohort",
+        "reuse_local_from": str(Path(reuse_local_from).resolve()) if reuse_local_from else None,
+        "local_reuse_rule": "Retain only completed non-LLM baselines from a pre-provider startup attempt, after exact target, budget, seed and scientific-source checks; no loss-based selection",
+    }
+    write_json(output / "protocol.json", protocol)
+    shutil.copytree(Path(entries[0]["path"]) / "source", output / "source")
+    (output / "protocol.sha256").write_text(digest(output / "protocol.json") + "\n")
+    (output / "logs").mkdir()
+    if reuse_local_from:
+        reuse_local_results(output, reuse_local_from, protocol)
+    write_json(output / "progress.json", {"status": "prepared", "completed": 0, "total": protocol["total_runs"]})
+    return protocol
+
+
+def reuse_local_results(output, previous, config):
+    output, previous = Path(output), Path(previous)
+    receipts = []
+    sources = ("benchmark.py", "design.py", "search.py", "materials.py", "scattering.py", "simulator.py", "optogpt_baseline.py")
+    for entry in config["targets"]:
+        new, old = Path(entry["path"]), previous / "targets" / entry["name"]
+        old_config = json.loads((old / "protocol.json").read_text())
+        if digest(old / "target.npy") != entry["target_sha256"]:
+            raise ValueError("Cannot reuse baseline with a different target")
+        if (old_config["evaluation_budget"] != config["charged_spectrum_allowance"] or
+                old_config["refinement_updates"] != config["refinement_updates"]):
+            raise ValueError("Cannot reuse baseline with a different budget/refinement")
+        for name in sources:
+            if digest(old / "source/Opto" / name) != digest(new / "source/Opto" / name):
+                raise ValueError("Cannot reuse changed scientific implementation: " + name)
+        for method in ("numerical", "optogpt"):
+            for seed in config["seeds"]:
+                run_name = f"{method}-seed-{seed:03d}"
+                source, destination = old / "runs" / run_name, new / "runs" / run_name
+                summary = source / "summary.json"
+                if not summary.exists() or json.loads(summary.read_text())["status"] != "completed":
+                    continue
+                if not destination.exists():
+                    shutil.copytree(source, destination)
+                if digest(destination / "summary.json") != digest(summary):
+                    raise ValueError("Existing destination differs from reusable baseline")
+                receipt = {"target": entry["name"], "method": method, "seed": seed, "source": str(source.resolve()),
+                           "summary_sha256": digest(summary), "reason": "Completed local work retained after Harness startup repair"}
+                write_json(destination / "reuse_provenance.json", receipt)
+                receipts.append(receipt)
+    write_json(output / "reused_local_runs.json", receipts)
+    return receipts
+
+
+def queues(config):
+    paid, local = [], []
+    for index, seed in enumerate(config["seeds"]):
+        order = np.random.default_rng(20261112 + seed).permutation(len(config["targets"]))
+        for j in order:
+            entry = config["targets"][int(j)]
+            rotation = (index + int(j)) % len(PAID)
+            for method in PAID[rotation:] + PAID[:rotation]:
+                paid.append((entry, method, seed))
+            for method in METHODS[4:]:
+                local.append((entry, method, seed))
+    return paid, local
+
+
+def verify_source(output, config):
+    if digest(output / "protocol.json") != (output / "protocol.sha256").read_text().strip():
+        raise ValueError("Campaign protocol changed after preparation")
+    for entry in config["targets"]:
+        path = Path(entry["path"])
+        if digest(path / "protocol.json") != entry["protocol_sha256"] or digest(path / "target.npy") != entry["target_sha256"]:
+            raise ValueError("Prepared target protocol changed")
+        for name, expected in json.loads((path / "source_sha256.json").read_text()).items():
+            if digest(path / "source/Opto" / name) != expected:
+                raise ValueError("Frozen source changed: " + name)
+        transport = json.loads((path / "protocol.json").read_text())
+        if digest(transport["transport_file"]) != transport["transport_sha256"]:
+            raise ValueError("Shared Harness transport changed")
+    if digest(Path(config["checkpoint_dir"]) / "optogpt.pt") != config["checkpoint_sha256"]:
+        raise ValueError("Checkpoint changed")
+
+
+def run_checks(path, method, config):
+    """Check operation and channel isolation; never gate on scientific outcome."""
+    path = Path(path)
+    issues = []
+    summary_path = path / "summary.json"
+    if not summary_path.exists():
+        return ["missing summary"]
+    summary = json.loads(summary_path.read_text())
+    if summary["status"] != "completed":
+        issues.append("run did not complete cleanly")
+    if not 0 < summary["charged_evaluations"] <= config["charged_spectrum_allowance"]:
+        issues.append("evaluation accounting outside allowance")
+    if method not in PAID:
+        return issues
+    insertion, returns = CHANNELS[method]
+    requests = summary.get("requests", [])
+    if len(requests) != 3:
+        issues.append("expected three LLM rounds")
+    for index, request in enumerate(requests):
+        if request.get("status") != "completed":
+            issues.append(f"round {index+1} failed to execute")
+        workspace = Path(request.get("workspace", path / "missing-workspace"))
+        for name in ("NUMERICAL_ARCHIVE.json", "NUMERICAL_STATE.json"):
+            if (workspace / "CONTEXT" / name).exists() != (returns and index > 0):
+                issues.append(f"wrong numerical context in round {index+1}")
+        history = workspace / "CONTEXT/LLM_HISTORY.json"
+        if history.exists() and any(r.get("source") not in ("llm_direct", "llm_probe")
+                                    for r in json.loads(history.read_text())["evaluations"]):
+            issues.append("refinement or numerical result leaked into own-history file")
+        manifest = workspace / "run_manifest.json"
+        if not manifest.exists() or not json.loads(manifest.read_text()).get("workspace_only_tools"):
+            issues.append("workspace tool restriction not configured")
+        access = workspace / "workspace-tool-access.jsonl"
+        if not access.exists() or not access.stat().st_size:
+            issues.append("missing executed tool-isolation audit")
+        else:
+            for line in access.read_text().splitlines():
+                record = json.loads(line)
+                if record["allowed"] and record["name"] not in ("read", "write", "edit", "glob", "grep"):
+                    issues.append("unexpected permitted tool")
+    counts = summary.get("source_counts", {})
+    expected_refinement = insertion and counts.get("llm_direct", 0) > 0
+    if bool(counts.get("llm_refined", 0)) != expected_refinement:
+        issues.append("LLM refinement does not match insertion channel")
+    archive = json.loads((path / "archive.json").read_text())
+    if not insertion and any(r.get("source", "").startswith("llm") for r in archive):
+        issues.append("LLM design entered return-only/independent archive")
+    return sorted(set(issues))
+
+
+def campaign(output, *, live=False, dsh_home=DEFAULT_DSH_HOME):
+    if not live:
+        raise ValueError("This paid campaign requires --live")
+    output = Path(output).resolve()
+    config = json.loads((output / "protocol.json").read_text())
+    lock = (output / "controller.lock").open("w")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    verify_source(output, config)
+    paid, local = queues(config)
+    active, outcomes = [], []
+    guard_path = output / "spending_guard.json"
+    initial = read_balance(dsh_home)
+    if initial["currency"] != config["currency"]:
+        raise ValueError("Account currency differs from protocol")
+    now = time.time()
+    if guard_path.exists():
+        guard = json.loads(guard_path.read_text())
+        # Resuming cannot reset the clock, prior expenditure, or a closed guard.
+        guard["observed_spend"] += max(0., guard["balance"] - initial["balance"])
+        guard.update(balance=initial["balance"], updated_unix=now)
+    else:
+        guard = {"status": "active", "currency": initial["currency"], "initial_balance": initial["balance"],
+                 "balance": initial["balance"], "observed_spend": 0., "cap": config["spend_cap"],
+                 "stop_at": config["stop_paid_at_observed_balance_decrease"], "updated_unix": now,
+                 "started_unix": now, "deadline_unix": now + config["maximum_seconds"]}
+        if initial["balance"] < config["minimum_initial_reserve"]:
+            guard["status"] = "insufficient_reserve"
+    write_json(guard_path, guard)
+    env = dict(os.environ)
+    repo = Path(__import__("RL4CRN").__file__).resolve().parent.parent
+    env.update(PYTHONPATH=str(repo), OPTO_SPEND_GUARD=str(guard_path),
+               OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
+               MPLCONFIGDIR=str(output / "mpl-cache"))
+    check_seeds = set(config["initial_check_seeds"])
+    phase_passed = False
+    last_balance = last_save = last_analysis = 0.
+    def save(status):
+        write_json(output / "progress.json", {"status": status, "pid": os.getpid(),
+            "completed": sum(o["status"].startswith("completed") for o in outcomes),
+            "processed": len(outcomes), "total": config["total_runs"], "outcomes": outcomes,
+            "active": [{k: v for k, v in j.items() if k not in ("process", "log")} for j in active],
+            "pending_paid": len(paid), "pending_local": len(local), "initial_check_passed": phase_passed,
+            "elapsed_seconds": time.time()-guard["started_unix"], "spending": guard,
+            "updated_at_utc": datetime.now(timezone.utc).isoformat()})
+    def shutdown(*_):
+        raise KeyboardInterrupt("Campaign stop requested")
+    signal.signal(signal.SIGTERM, shutdown)
+    try:
+        while paid or local or active:
+            now = time.time()
+            if now-last_balance >= 20:
+                try:
+                    balance = read_balance(dsh_home)
+                    if balance["currency"] != guard["currency"]:
+                        raise ValueError("Currency changed")
+                    guard["observed_spend"] += max(0., guard["balance"]-balance["balance"])
+                    guard.update(balance=balance["balance"], updated_unix=time.time())
+                    guard.pop("last_balance_error", None)
+                    if guard["observed_spend"] >= guard["stop_at"]:
+                        guard["status"] = "spending_limit"
+                except Exception as exc:
+                    guard["last_balance_error"] = type(exc).__name__
+                    if now-guard["updated_unix"] > 90:
+                        guard["status"] = "balance_unavailable"
+                last_balance = now
+            if (output / "STOP").exists():
+                guard["status"] = "user_stop_file"
+            if now >= guard["deadline_unix"]:
+                guard["status"] = "time_limit"
+            write_json(guard_path, guard)
+            for job in active[:]:
+                code = job["process"].poll()
+                if code is None:
+                    continue
+                job["log"].close()
+                issues = run_checks(job["run_dir"], job["method"], config)
+                summary = Path(job["run_dir"]) / "summary.json"
+                status = json.loads(summary.read_text())["status"] if summary.exists() else "failed"
+                result = {k: job[k] for k in ("target", "method", "seed")}
+                result.update(returncode=code, status=status, validation_issues=issues)
+                outcomes.append(result)
+                write_json(Path(job["run_dir"]) / "execution_check.json", result)
+                active.remove(job)
+                if job["method"] in PAID and issues and guard["status"] == "active":
+                    # Stop escalation immediately on real execution/isolation problems.
+                    guard["status"] = "execution_check_failed"
+                    write_json(guard_path, guard)
+            first = [o for o in outcomes if o["seed"] in check_seeds]
+            if not phase_passed and len(first) == len(check_seeds)*len(config["targets"])*len(METHODS):
+                phase_passed = all(o["status"] == "completed" and not o.get("validation_issues") for o in first)
+                write_json(output / "initial_execution_check.json", {"passed": phase_passed, "runs": first,
+                    "criterion": "Execution and channel isolation only; no loss/outcome condition"})
+                if not phase_passed:
+                    guard["status"] = "initial_execution_check_failed"
+                    write_json(guard_path, guard)
+            if guard["status"] != "active":
+                while paid:
+                    entry, method, seed = paid.pop(0)
+                    outcomes.append({"target": entry["name"], "method": method, "seed": seed,
+                                     "status": "not_launched_" + guard["status"]})
+            if guard["status"] in ("time_limit", "user_stop_file"):
+                while local:
+                    entry, method, seed = local.pop(0)
+                    outcomes.append({"target": entry["name"], "method": method, "seed": seed,
+                                     "status": "not_launched_" + guard["status"]})
+                for j in active:
+                    if j["method"] not in PAID and j["process"].poll() is None:
+                        os.killpg(j["pid"], signal.SIGTERM)
+            for queue, is_paid, limit in [(paid, True, config["paid_concurrency"]),
+                                          (local, False, config["local_concurrency"])]:
+                while queue and sum((j["method"] in PAID) == is_paid for j in active) < limit:
+                    if is_paid and not phase_passed and guard["status"] == "active" and queue[0][2] not in check_seeds:
+                        break
+                    entry, method, seed = queue.pop(0)
+                    path = Path(entry["path"]) / "runs" / f"{method}-seed-{seed:03d}"
+                    if path.exists():
+                        issues = run_checks(path, method, config)
+                        status = "completed" if not issues else "existing_incomplete"
+                        outcomes.append({"target": entry["name"], "method": method, "seed": seed,
+                                         "status": status, "validation_issues": issues, "existing": True})
+                        if issues:
+                            raise RuntimeError("Existing incomplete run requires investigation: " + str(path))
+                        continue
+                    if method == "optogpt":
+                        command = [sys.executable, "-m", "Opto.optogpt_baseline", "--output", entry["path"],
+                                   "--method", method, "--seed", str(seed), "--checkpoint-dir", config["checkpoint_dir"]]
+                    else:
+                        command = [sys.executable, "-m", "Opto.benchmark", "run", "--output", entry["path"],
+                                   "--method", method, "--seed", str(seed), "--dsh-home", str(dsh_home)]
+                        if is_paid:
+                            command.append("--live")
+                    log = (output / "logs" / f"{entry['name']}-{method}-{seed:03d}.log").open("w")
+                    process = subprocess.Popen(command, cwd=Path(entry["path"]) / "source", env=env,
+                                               stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                    active.append({"target": entry["name"], "method": method, "seed": seed,
+                                   "run_dir": str(path), "pid": process.pid, "process": process, "log": log})
+            if now-last_save >= 10:
+                save("running")
+                last_save = now
+            if now-last_analysis >= 90:
+                command = [sys.executable, "-m", "Opto.ablation_analysis", "--output", str(output)]
+                # Analysis cannot block guard updates for a long plotting pass.
+                try:
+                    analysis = subprocess.run(command, env=env, cwd=output / "source", capture_output=True, text=True, timeout=45)
+                    if analysis.returncode:
+                        write_json(output / "analysis_error.json", {"error": analysis.stderr[-4000:]})
+                except subprocess.TimeoutExpired:
+                    write_json(output / "analysis_error.json", {"error": "Plot refresh exceeded 45 seconds; experiments continue"})
+                last_analysis = time.time()
+            time.sleep(1)
+        save("completed" if all(o["status"] == "completed" and not o.get("validation_issues") for o in outcomes)
+             else "incomplete_or_errors")
+    except BaseException as exc:
+        write_json(output / "failure.json", {"error": str(exc), "traceback": traceback.format_exc()})
+        save("stopped_or_failed")
+        raise
+    finally:
+        guard.update(final_reason=guard["status"], status="closed", updated_unix=time.time())
+        write_json(guard_path, guard)
+        if active:
+            time.sleep(12)  # allow provider stages to observe guard and kill their process groups
+            for j in active:
+                if j["process"].poll() is None:
+                    os.killpg(j["pid"], signal.SIGTERM)
+                j["log"].close()
+        lock.close()
+    from .ablation_analysis import analyze, verify_winners
+    analyze(output)
+    verify_winners(output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("prepare", "campaign", "analyze"))
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--reference", type=Path, default=Path("Opto/runs/overnight-20261111"))
+    parser.add_argument("--checkpoint-dir", type=Path, default=Path("Opto/checkpoints"))
+    parser.add_argument("--live", action="store_true")
+    parser.add_argument("--reuse-local-from", type=Path)
+    parser.add_argument("--dsh-home", type=Path, default=DEFAULT_DSH_HOME)
+    args = parser.parse_args()
+    if args.action == "prepare":
+        prepare_study(args.output, args.reference, args.checkpoint_dir, reuse_local_from=args.reuse_local_from)
+    elif args.action == "campaign":
+        campaign(args.output, live=args.live, dsh_home=args.dsh_home)
+    else:
+        from .ablation_analysis import analyze
+        analyze(args.output)
+
+
+if __name__ == "__main__":
+    main()

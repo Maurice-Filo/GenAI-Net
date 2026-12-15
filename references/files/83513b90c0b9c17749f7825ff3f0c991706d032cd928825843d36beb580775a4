@@ -1,0 +1,411 @@
+"""Separate OptoGPT + AdaGrad extension matched to Full-duplex elapsed time.
+
+No LLM requests. The controller waits for each reference seed to finish, then
+spends its recorded elapsed time on fresh OptoGPT samples and refinement.
+"""
+import argparse
+import csv
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import traceback
+
+import numpy as np
+import torch
+
+from .optogpt_baseline import OptoGPT, CHECKPOINT_HASH
+from .search import MeteredSimulator, write_json
+
+TARGETS = ("notch_550", "two_band", "broadband_absorber")
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+class TimeLimitReached(RuntimeError):
+    pass
+
+
+class TimedSimulator(MeteredSimulator):
+    def __init__(self, output, target):
+        # No evaluation cap: this study uses elapsed time as the stopping rule.
+        super().__init__(output, target, 2**63-1)
+        self.deadline = None
+
+    def check_time(self):
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise TimeLimitReached()
+
+    def evaluate(self, *args, **kwargs):
+        self.check_time()
+        spectrum = super().evaluate(*args, **kwargs)
+        # A forward call crossing the deadline may be in the ledger; the final
+        # endpoint explicitly excludes improvements completed after the limit.
+        self.check_time()
+        return spectrum
+
+
+def eligible_best(records, seconds):
+    eligible = [r for r in records if r["elapsed_seconds"] <= seconds]
+    return min(eligible, key=lambda r: r["loss"]) if eligible else None
+
+
+def sample_pool(model, target, seed, block, check, progress, size=123):
+    """The first pool exactly reproduces the existing baseline's sampling."""
+    check()
+    candidates = model.generate(target, 1, seed, greedy=True) if block == 0 else []
+    check()
+    while len(candidates) < size:
+        count = min(16, size-len(candidates))
+        sample_seed = seed*1000+len(candidates) if block == 0 else int(
+            np.random.SeedSequence([seed, 20261112, block, len(candidates)]).generate_state(1)[0])
+        candidates.extend(model.generate(target, count, sample_seed))
+        check()
+        progress("generation")
+    return candidates
+
+
+def prepare(output, reference, concurrency=10):
+    output, reference = Path(output).resolve(), Path(reference).resolve()
+    base = json.loads((reference / "protocol.json").read_text())
+    root = Path(__file__).resolve().parent
+    compared = ("optogpt_baseline.py", "search.py", "design.py", "materials.py", "scattering.py", "simulator.py")
+    for name in compared:
+        if digest(root / name) != digest(reference / "source/Opto" / name):
+            raise ValueError(f"Scientific source differs from the reference cohort: {name}")
+    if concurrency < 1 or digest(Path(base["checkpoint_dir"]) / "optogpt.pt") != CHECKPOINT_HASH:
+        raise ValueError("Invalid concurrency or checkpoint")
+    output.mkdir(parents=True, exist_ok=False)
+    targets = []
+    for name in TARGETS:
+        entry = next(e for e in base["targets"] if e["name"] == name)
+        destination = output / "targets" / name
+        destination.mkdir(parents=True)
+        for filename in ("target.npy", "TARGET.csv"):
+            shutil.copyfile(Path(entry["path"]) / filename, destination / filename)
+        targets.append({"name": name, "path": str(destination), "reference_path": entry["path"],
+                        "target_sha256": digest(destination / "target.npy")})
+    shutil.copytree(root, output / "source/Opto", ignore=shutil.ignore_patterns(
+        "runs", "checkpoints", "reports", "validation", "tests", "__pycache__", ".pytest_cache", ".mplconfig"))
+    source = output / "source/Opto"
+    hashes = {str(p.relative_to(source)): digest(p) for p in sorted(source.rglob("*")) if p.is_file()}
+    write_json(output / "source_sha256.json", hashes)
+    protocol = {"protocol": "opto-walltime-extension-v1", "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "reference_campaign": str(reference), "reference_protocol_sha256": digest(reference / "protocol.json"),
+        "targets": targets, "seeds": base["seeds"], "total_runs": len(TARGETS)*len(base["seeds"]),
+        "concurrency": concurrency, "cpu_threads_per_run": 1, "checkpoint_dir": base["checkpoint_dir"],
+        "checkpoint_sha256": CHECKPOINT_HASH, "refinement_updates": base["refinement_updates"], "starts": 4,
+        "pool_size": 123, "sampling": "Initial pool: identical 1 greedy + 122 top-k=10/top-p=.9 samples; "
+            "subsequent pools: 123 fresh stochastic samples from the same fixed checkpoint. "
+            "Score each pool, then refine all its candidates in ascending raw-loss order.",
+        "refinement": "Unchanged four starts, 100 AdaGrad updates per start: supplied thicknesses plus "
+            "three log-uniform starts, bounds 10–500 nm, lr=0.1 on thickness/100 nm. No deduplication or cache.",
+        "time_budget": "Each seed's completed Full-duplex summary.elapsed_seconds, including LLM waiting. "
+            "OptoGPT timing includes checkpoint loading, generation, scoring, refinement and online logging; "
+            "excludes interpreter/import and simulator initialization, matching the existing baseline clock. "
+            "Full-duplex also excludes simulator/policy initialization. Post-run reference verification is excluded.",
+        "stopping": "Check deadline before and after every forward evaluation and generation batch. "
+            "Retain only improvements completed at or before deadline; partial refinement is allowed. "
+            "Record any final operation overshoot and all attempted evaluations.",
+        "reporting": "Exploratory extension; not pooled into the evaluation-matched ablation. Paired seeds, "
+            "time-normalized convergence, endpoint losses, evaluation counts, and candidate/topology counts. "
+            "No inference from incomplete cohorts.",
+        "llm_calls": 0, "controller_max_wait_hours": 72}
+    write_json(output / "protocol.json", protocol)
+    (output / "logs").mkdir()
+    write_json(output / "progress.json", {"status": "prepared", "completed": 0, "total": protocol["total_runs"]})
+    return protocol
+
+
+def reference_ready(entry, seed):
+    path = Path(entry["reference_path"]) / "runs" / f"full-seed-{seed:03d}"
+    if not (path / "summary.json").exists() or not (path / "execution_check.json").exists():
+        return False
+    return (json.loads((path / "summary.json").read_text())["status"] == "completed"
+            and not json.loads((path / "execution_check.json").read_text()).get("validation_issues"))
+
+
+def run(output, target_name, seed):
+    output = Path(output).resolve()
+    config = json.loads((output / "protocol.json").read_text())
+    entry = next(e for e in config["targets"] if e["name"] == target_name)
+    if seed not in config["seeds"] or not reference_ready(entry, seed):
+        raise ValueError("A clean completed matched Full-duplex reference is required")
+    target_dir = Path(entry["path"])
+    if digest(target_dir / "target.npy") != entry["target_sha256"]:
+        raise ValueError("Target changed")
+    path = target_dir / "runs" / f"optogpt-seed-{seed:03d}"
+    path.mkdir(parents=True, exist_ok=False)
+    ref_path = Path(entry["reference_path"]) / "runs" / f"full-seed-{seed:03d}"
+    for name in ("summary.json", "improvements.jsonl"):
+        shutil.copyfile(ref_path / name, path / ("reference_" + name))
+    reference = json.loads((path / "reference_summary.json").read_text())
+    seconds = float(reference["elapsed_seconds"])
+    if not np.isfinite(seconds) or seconds <= 0:
+        raise ValueError("Invalid reference time")
+    torch.set_num_threads(1)
+    torch.manual_seed(seed)
+    target = np.load(target_dir / "target.npy")
+    meter = TimedSimulator(path, target)
+    rng = np.random.default_rng(seed)
+    block = raw_count = refined_count = completed_blocks = 0
+    topologies, designs = set(), set()
+    phase, partial_refinement = "loading", False
+    begun, cpu = time.monotonic(), time.process_time()
+    meter.started, meter.deadline = begun, begun+seconds
+    def progress(stage):
+        nonlocal phase
+        phase = stage
+        write_json(path / "progress.json", {"status": "running", "stage": stage, "target": target_name,
+            "seed": seed, "time_budget_seconds": seconds, "elapsed_seconds": time.monotonic()-begun,
+            "evaluations": meter.used, "raw_candidates": raw_count, "refined_candidates": refined_count,
+            "completed_pools": completed_blocks, "distinct_topologies": len(topologies),
+            "best_loss": meter.best["loss"] if meter.best else None,
+            "updated_at_utc": datetime.now(timezone.utc).isoformat()})
+    try:
+        progress("loading")
+        model = OptoGPT(config["checkpoint_dir"])
+        load_seconds = time.monotonic()-begun
+        with (path / "direct_candidates.jsonl").open("w", buffering=1) as direct_stream, \
+             (path / "designs.jsonl").open("w", buffering=1) as refined_stream, \
+             (path / "pools.jsonl").open("w", buffering=1) as pool_stream:
+            try:
+                while True:
+                    candidates = sample_pool(model, target, seed, block, meter.check_time, progress, config["pool_size"])
+                    direct = []
+                    progress("scoring")
+                    for i, candidate in enumerate(candidates):
+                        record = {**meter.score(candidate, "optogpt_direct"), "pool": block, "candidate_index": i}
+                        direct.append(record)
+                        direct_stream.write(json.dumps(record)+"\n")
+                        raw_count += 1
+                        topologies.add(tuple(record["materials"]))
+                        designs.add((tuple(record["materials"]), tuple(record["thickness_nm"])))
+                    for candidate in sorted(direct, key=lambda r: (r["loss"], r["candidate_index"])):
+                        progress("refinement")
+                        partial_refinement = True
+                        record = meter.refine(candidate["materials"], rng, steps=config["refinement_updates"],
+                            first_nm=candidate["thickness_nm"], source="optogpt_refined")
+                        partial_refinement = False
+                        refined_count += 1
+                        refined_stream.write(json.dumps({**record, "pool": block,
+                                                        "candidate_index": candidate["candidate_index"]})+"\n")
+                    completed_blocks += 1
+                    pool_stream.write(json.dumps({"pool": block, "elapsed_seconds": time.monotonic()-begun,
+                        "evaluations": meter.used, "raw_candidates": raw_count,
+                        "refined_candidates": refined_count, "distinct_topologies": len(topologies),
+                        "distinct_sampled_designs": len(designs), "best_loss": meter.best["loss"],
+                        "best_raw_loss_in_pool": min(r["loss"] for r in direct)})+"\n")
+                    block += 1
+            except TimeLimitReached:
+                pass
+        elapsed, cpu_elapsed = time.monotonic()-begun, time.process_time()-cpu
+        records = [json.loads(line) for line in (path / "improvements.jsonl").read_text().splitlines()]
+        best = eligible_best(records, seconds)
+        if best is None:
+            raise RuntimeError("No scored candidate completed within the time allowance")
+        check_started = time.monotonic()
+        reference_spectrum = meter.base.reference(best["materials"], best["thickness_nm"]).vector().numpy()
+        check_mae = float(np.abs(reference_spectrum-target).mean())
+        if abs(check_mae-best["loss"]) > 1e-9:
+            raise RuntimeError("Best design disagrees with independent NumPy TMM")
+        summary = {"status": "completed", "target": target_name, "method": "optogpt", "seed": seed,
+            "time_budget_seconds": seconds, "elapsed_seconds": elapsed,
+            "overshoot_seconds": max(0., elapsed-seconds), "main_process_cpu_seconds": cpu_elapsed,
+            "load_seconds": load_seconds, "charged_evaluations": meter.used,
+            "raw_candidates": raw_count, "refined_candidates": refined_count, "completed_pools": completed_blocks,
+            "distinct_topologies": len(topologies), "distinct_sampled_designs": len(designs),
+            "partial_refinement_at_deadline": partial_refinement, "stage_at_deadline": phase,
+            "best": best, "post_deadline_improvements_excluded": sum(r["elapsed_seconds"] > seconds for r in records),
+            "reference_full_loss": reference["best"]["loss"],
+            "reference_full_evaluations": reference["charged_evaluations"],
+            "reference_full_llm_wait_seconds": reference["llm_waiting_seconds"],
+            "reference_run": str(ref_path), "reference_summary_sha256": digest(path / "reference_summary.json"),
+            "reference_verification_mae": check_mae,
+            "verification_seconds_excluded_from_timing": time.monotonic()-check_started}
+        write_json(path / "summary.json", summary)
+        write_json(path / "progress.json", {k: v for k, v in summary.items() if k != "best"} | {"best_loss": best["loss"]})
+        return summary
+    except BaseException as exc:
+        write_json(path / "failure.json", {"error": str(exc), "traceback": traceback.format_exc()})
+        raise
+    finally:
+        meter.close()
+
+
+def analyze(output):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    output = Path(output)
+    config = json.loads((output / "protocol.json").read_text())
+    analysis = output / "analysis"
+    analysis.mkdir(exist_ok=True)
+    rows = []
+    plt.rcParams.update({"font.size": 9, "pdf.fonttype": 42, "axes.spines.top": False, "axes.spines.right": False})
+    fig, axes = plt.subplots(1, 3, figsize=(12, 4.2), layout="constrained")
+    grid = np.linspace(0, 1, 251)
+    for ax, entry, letter in zip(axes, config["targets"], "DEF"):
+        series = {"full": [], "optogpt": []}
+        for path in sorted((Path(entry["path"]) / "runs").glob("*/summary.json")):
+            summary = json.loads(path.read_text())
+            if summary["status"] != "completed":
+                continue
+            seconds = summary["time_budget_seconds"]
+            row = {k: summary[k] for k in ("target", "seed", "time_budget_seconds", "elapsed_seconds", "overshoot_seconds",
+                "charged_evaluations", "raw_candidates", "refined_candidates", "distinct_topologies",
+                "reference_full_loss", "reference_full_evaluations")}
+            row.update(optogpt_loss=summary["best"]["loss"],
+                       optogpt_improvement_over_full=summary["reference_full_loss"]-summary["best"]["loss"])
+            rows.append(row)
+            for method, filename in (("full", "reference_improvements.jsonl"), ("optogpt", "improvements.jsonl")):
+                records = [json.loads(line) for line in (path.parent / filename).read_text().splitlines()]
+                timestamps = np.array([r["elapsed_seconds"] for r in records])
+                losses = np.array([r["loss"] for r in records])
+                indices = np.searchsorted(timestamps, grid*seconds, side="right")-1
+                values = np.full(len(grid), np.nan)
+                valid = indices >= 0
+                values[valid] = losses[indices[valid]]
+                # The existing Full-duplex meter starts shortly before its run
+                # clock; use the actual summary endpoint at normalized time 1.
+                values[-1] = row["reference_full_loss"] if method == "full" else row["optogpt_loss"]
+                series[method].append(values)
+        for method, color, label in (("full", "#7b3294", "Full duplex"), ("optogpt", "#c44e52", "OptoGPT + AdaGrad")):
+            if not series[method]:
+                continue
+            values = np.array(series[method])
+            valid = np.isfinite(values).all(0)
+            q = np.quantile(values[:, valid], [.25, .5, .75], axis=0)
+            ax.step(grid[valid], q[1], where="post", color=color, label=f"{label} (n={len(values)})")
+            ax.fill_between(grid[valid], q[0], q[2], step="post", color=color, alpha=.15)
+        ax.set(title=f"{letter}  {entry['name'].replace('_', ' ')}", xlabel="Fraction of matched elapsed-time allowance",
+               ylabel="Best R/T MAE", yscale="log", xlim=(0, 1))
+        if series["full"]:
+            ax.legend(frameon=False, fontsize=8)
+        else:
+            ax.text(.5, .5, "Waiting for completed pairs", transform=ax.transAxes, ha="center")
+    fig.suptitle(f"OptoGPT wall-time extension · {len(rows)}/{config['total_runs']} pairs complete · median and IQR")
+    for suffix in ("pdf", "png"):
+        fig.savefig(analysis / f"walltime_convergence.{suffix}", dpi=160)
+    plt.close(fig)
+    if rows:
+        with (analysis / "paired_endpoints.csv").open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+    write_json(analysis / "paired_endpoints.json", rows)
+
+
+def controller(output):
+    output = Path(output).resolve()
+    config = json.loads((output / "protocol.json").read_text())
+    lock = (output / "controller.lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    (output / "controller.pid").write_text(str(os.getpid())+"\n")
+    source = output / "source"
+    for name, expected in json.loads((output / "source_sha256.json").read_text()).items():
+        if digest(source / "Opto" / name) != expected:
+            raise ValueError(f"Frozen source changed: {name}")
+    env = os.environ.copy()
+    env.update(OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", NUMEXPR_NUM_THREADS="1",
+               PYTHONPATH=str(source), MPLCONFIGDIR=str(output / "mpl-cache"))
+    pending = [(e, s) for s in config["seeds"] for e in config["targets"]]
+    active, outcomes = [], []
+    begun = time.monotonic()
+    last_save = last_analysis = 0.
+    def save(status):
+        write_json(output / "progress.json", {"status": status, "pid": os.getpid(),
+            "completed": sum(r["status"] == "completed" for r in outcomes), "total": config["total_runs"],
+            "active": [{k: v for k, v in j.items() if k not in ("process", "log")} for j in active],
+            "waiting_for_reference": [{"target": e["name"], "seed": s} for e, s in pending if not reference_ready(e, s)],
+            "ready_pending": sum(reference_ready(e, s) for e, s in pending), "outcomes": outcomes,
+            "elapsed_seconds": time.monotonic()-begun, "updated_at_utc": datetime.now(timezone.utc).isoformat()})
+    try:
+        while pending or active:
+            if (output / "STOP").exists() or time.monotonic()-begun > config["controller_max_wait_hours"]*3600:
+                save("stopped")
+                return
+            for job in active[:]:
+                if job["process"].poll() is None and time.time() > job["deadline_unix"]+120:
+                    os.killpg(job["pid"], signal.SIGTERM)
+                    job["process"].wait(timeout=10)
+                if job["process"].poll() is not None:
+                    summary_file = Path(job["run_dir"]) / "summary.json"
+                    status = json.loads(summary_file.read_text())["status"] if summary_file.exists() else "failed"
+                    outcomes.append({"target": job["target"], "seed": job["seed"],
+                                     "status": status, "returncode": job["process"].returncode})
+                    job["log"].close()
+                    active.remove(job)
+            for entry, seed in pending[:]:
+                if len(active) >= config["concurrency"]:
+                    break
+                if not reference_ready(entry, seed):
+                    continue
+                folder = Path(entry["path"]) / "runs" / f"optogpt-seed-{seed:03d}"
+                if folder.exists():
+                    summary_file = folder / "summary.json"
+                    status = json.loads(summary_file.read_text())["status"] if summary_file.exists() else "existing_incomplete"
+                    outcomes.append({"target": entry["name"], "seed": seed, "status": status, "existing": True})
+                    pending.remove((entry, seed))
+                    continue
+                ref = json.loads((Path(entry["reference_path"]) / "runs" / f"full-seed-{seed:03d}" / "summary.json").read_text())
+                log = (output / "logs" / f"{entry['name']}-{seed:03d}.log").open("w")
+                command = [sys.executable, "-m", "Opto.walltime_benchmark", "run", "--output", str(output),
+                           "--target", entry["name"], "--seed", str(seed)]
+                process = subprocess.Popen(command, cwd=source, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                           start_new_session=True)
+                active.append({"target": entry["name"], "seed": seed, "run_dir": str(folder), "pid": process.pid,
+                               "time_budget_seconds": ref["elapsed_seconds"],
+                               "deadline_unix": time.time()+ref["elapsed_seconds"], "process": process, "log": log})
+                pending.remove((entry, seed))
+            now = time.monotonic()
+            if now-last_save > 5:
+                save("running")
+                last_save = now
+            if now-last_analysis > 120:
+                result = subprocess.run([sys.executable, "-m", "Opto.walltime_benchmark", "analyze", "--output", str(output)],
+                                        cwd=source, env=env, capture_output=True, text=True, timeout=45)
+                if result.returncode:
+                    write_json(output / "analysis_error.json", {"error": result.stderr[-4000:]})
+                last_analysis = now
+            time.sleep(2)
+        analyze(output)
+        save("completed" if all(r["status"] == "completed" for r in outcomes) else "completed_with_errors")
+    except BaseException as exc:
+        write_json(output / "failure.json", {"error": str(exc), "traceback": traceback.format_exc()})
+        save("failed")
+        raise
+    finally:
+        for job in active:
+            if job["process"].poll() is None:
+                os.killpg(job["pid"], signal.SIGTERM)
+            job["log"].close()
+        lock.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("prepare", "run", "controller", "analyze"))
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--concurrency", type=int, default=10)
+    parser.add_argument("--target", choices=TARGETS)
+    parser.add_argument("--seed", type=int)
+    args = parser.parse_args()
+    if args.command == "prepare":
+        prepare(args.output, args.reference, args.concurrency)
+    elif args.command == "run":
+        run(args.output, args.target, args.seed)
+    elif args.command == "controller":
+        controller(args.output)
+    else:
+        analyze(args.output)

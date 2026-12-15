@@ -1,0 +1,100 @@
+{
+  "benchmark": {
+    "aggregate_plot_title": "Logic Circuit Search Progress (3 seeds)",
+    "figure_dir": "comparisons/rpa_search/figures",
+    "log_y": true,
+    "min_ode_simulations": 102300,
+    "name": "logic5_four_arm_100epoch",
+    "output_root": "comparisons/rpa_search/data/raw",
+    "plot_method_run_ids": {
+      "circuitree": [
+        "logic_full102400_seed0_single",
+        "logic_full102400_seed1_single",
+        "logic_full102400_seed2_single"
+      ],
+      "random_search": [
+        "logic_full102400_seed0_parallel",
+        "logic_full102400_seed1_parallel",
+        "logic_full102400_seed2_parallel"
+      ],
+      "reaction_network_evolution_jl": [
+        "logic_full102400_seed0",
+        "logic_full102400_seed1",
+        "logic_full102400_seed2"
+      ],
+      "rl4crn": [
+        "logic_full102400_seed0_cvode",
+        "logic_full102400_seed1_cvode",
+        "logic_full102400_seed2_cvode"
+      ]
+    },
+    "plot_methods": [
+      "random_search",
+      "circuitree",
+      "reaction_network_evolution_jl",
+      "rl4crn"
+    ],
+    "plot_run_ids": [
+      "logic_full102400_seed0_parallel",
+      "logic_full102400_seed0_single",
+      "logic_full102400_seed0_cvode",
+      "logic_full102400_seed0",
+      "logic_full102400_seed1_parallel",
+      "logic_full102400_seed1_single",
+      "logic_full102400_seed1_cvode",
+      "logic_full102400_seed1",
+      "logic_full102400_seed2_parallel",
+      "logic_full102400_seed2_single",
+      "logic_full102400_seed2_cvode",
+      "logic_full102400_seed2"
+    ],
+    "plot_title": "Logic Circuit Search Progress",
+    "plot_ylabel": "Best-so-far logic loss",
+    "task": "logic",
+    "x_field": "ode_simulations"
+  },
+  "logic": {
+    "atol": 1e-08,
+    "formula": "chain_or_pairs_4",
+    "ic": [
+      "constant",
+      0.01
+    ],
+    "include_dilution": false,
+    "library_order": 2,
+    "n_inputs": 4,
+    "n_support_species": 0,
+    "n_t": 1000,
+    "rtol": 1e-08,
+    "solver": "CVODE",
+    "t_f": 100.0,
+    "weights": "transient"
+  },
+  "rl4crn": {
+    "batch_size": 1023,
+    "deep_layer_size": 1024,
+    "epochs": 100,
+    "hall_of_fame_size": 30,
+    "n_cpus": 6,
+    "policy_depth": 2,
+    "policy_width": 256,
+    "render_every": 0
+  },
+  "rne": {
+    "population_size": 64
+  },
+  "search": {
+    "candidate_budget": 214793,
+    "circuitree_workers": 1,
+    "max_added_reactions": 5,
+    "mcts_exploration": 1.4,
+    "mcts_iterations": 102400,
+    "random_chunk_size": 64,
+    "random_workers": 32,
+    "rate_constant_range": [
+      0.001,
+      100.0
+    ],
+    "seed": 1005
+  }
+}

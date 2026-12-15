@@ -1,0 +1,617 @@
+"""Optical search with isolated LLM requests and optional async refinement."""
+from concurrent.futures import Future, ThreadPoolExecutor
+from collections import Counter
+from contextlib import contextmanager
+import copy
+import json
+import os
+from pathlib import Path
+import queue
+import resource
+import threading
+import time
+import traceback
+
+import numpy as np
+import torch
+
+from .benchmark import CHANNELS, DEFAULT_DSH_HOME
+from .harness import OpticalHarnessClient, run_round
+from .search import Archive, MeteredSimulator, StructuralPolicy, mutate, random_sequence, write_json
+
+
+def cpu_seconds():
+    own = resource.getrusage(resource.RUSAGE_SELF)
+    children = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return own.ru_utime + own.ru_stime + children.ru_utime + children.ru_stime
+
+
+@contextmanager
+def timed_stage(totals, name):
+    begun = time.monotonic()
+    try:
+        yield
+    finally:
+        totals[name] += time.monotonic()-begun
+
+
+def check_request_isolation(path, requests):
+    """Audit actual workspace contents/accesses, without judging scientific results."""
+    issues, session_ids = [], []
+    root = (path/'workspaces').resolve()
+    for request in requests:
+        if not request.get('workspace'):
+            continue
+        workspace = Path(request['workspace']).resolve()
+        if not workspace.is_relative_to(root):
+            issues.append('Request workspace lies outside its own run')
+            continue
+        context_file = workspace/'CONTEXT/NUMERICAL_ARCHIVE.json'
+        if context_file.exists() != request['return_context_exposed']:
+            issues.append('Return-channel context exposure disagrees with protocol')
+        history = workspace/'CONTEXT/LLM_HISTORY.json'
+        if history.exists():
+            records = json.loads(history.read_text())['evaluations']
+            if any(r.get('source') not in ['llm_direct','llm_probe'] for r in records):
+                issues.append('Own LLM history contains numerical/refinement feedback')
+        access_file = workspace/'workspace-tool-access.jsonl'
+        if access_file.exists():
+            for line in access_file.read_text().splitlines():
+                record = json.loads(line)
+                if record['allowed'] and (record['name'] not in ['read','write','edit','glob','grep'] or
+                    not (workspace/record['path']).resolve().is_relative_to(workspace)):
+                    issues.append('Allowed tool access escaped the request workspace')
+        for route in workspace.glob('model-route-*.json'):
+            session_ids.append(route.stem.removeprefix('model-route-'))
+    if len(session_ids) != len(set(session_ids)):
+        issues.append('Session identifier was reused across requests')
+    return {'validation_issues': issues, 'session_ids': session_ids,
+            'request_workspaces_audited': sum(bool(r.get('workspace')) for r in requests)}
+
+
+class ProbeBroker:
+    """The harness queue thread submits work; only the numerical owner executes it."""
+    def __init__(self, target):
+        self.target = target.detach().clone()
+        self.pending = queue.Queue()
+        self.closed = threading.Event()
+
+    def score(self, candidate, source):
+        if self.closed.is_set():
+            raise RuntimeError('Probe service closed')
+        future = Future()
+        self.pending.put((copy.deepcopy(candidate), future))
+        if self.closed.is_set():
+            if not future.done():
+                future.set_exception(RuntimeError('Probe service closed'))
+        return future.result()
+
+    def close(self):
+        self.closed.set()
+        while True:
+            try:
+                _, future = self.pending.get_nowait()
+            except queue.Empty:
+                break
+            if not future.done():
+                future.set_exception(RuntimeError('Probe service closed'))
+
+
+def verify_designs(meter, target, designs):
+    checks = []
+    for label, best in designs.items():
+        if not best:
+            continue
+        try:
+            spectrum = meter.base.reference(best['materials'], best['thickness_nm']).vector().numpy()
+            loss = float(np.abs(spectrum-target).mean())
+            checks.append({'endpoint': label, 'recorded_loss': best['loss'], 'reference_loss': loss,
+                           'absolute_error': abs(loss-best['loss']), 'agrees': abs(loss-best['loss']) < 1e-9})
+        except Exception as exc:
+            checks.append({'endpoint': label, 'agrees': False, 'error': str(exc)})
+    return checks
+
+
+def run_search(output, target_name, method, seed, *, started=None, live=False,
+               dsh_home=DEFAULT_DSH_HOME, round_function=run_round, client_factory=OpticalHarnessClient):
+    output = Path(output)
+    config = json.loads((output/'protocol.json').read_text())
+    entry = next(e for e in config['targets'] if e['name'] == target_name)
+    if seed not in config['seeds'] or method not in (*CHANNELS, 'numerical'):
+        raise ValueError('Unknown method/seed')
+    insertion, returns = CHANNELS.get(method, (False, False))
+    if method in CHANNELS and not live:
+        raise ValueError('LLM-enabled run requires --live')
+    # This campaign explicitly has no spending gate, including inherited guards.
+    os.environ.pop('OPTO_SPEND_GUARD', None)
+    started = time.monotonic() if started is None else started
+    # Worker accounting includes imports before this function, just as wall time does.
+    cpu_start = 0.0 if config.get('include_worker_startup_cpu', True) else cpu_seconds()
+    path = output/'targets'/target_name/'runs'/f'{method}-seed-{seed:03d}'
+    path.mkdir(parents=True, exist_ok=False)
+    torch.set_num_threads(1)
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    llm_rng = np.random.default_rng(np.random.SeedSequence([seed, 741]))
+    target = np.load(output/'targets'/target_name/'target.npy')
+    budget = config['search_budget']['charged_spectrum_ceiling']
+    steps = config['refinement']['updates_per_start']
+    job_cost = 4*(steps+1)
+    meter = MeteredSimulator(path, target, budget)
+    meter.started = started
+    archive, policy = Archive(), StructuralPolicy()
+    client = client_factory(workspace_root=path/'workspaces',
+        dsh_home=config['communication'].get('harness_home', dsh_home),
+        timeout_seconds=config['communication']['timeout_seconds_per_stage'],
+        global_concurrency=config['resources_and_timing']['global_llm_stage_slots'],
+        model=config['communication']['model_called'], provider=config['communication']['provider'],
+        workspace_only_tools=True) if method in CHANNELS else None
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='opto-llm') if client else None
+    broker = ProbeBroker(meter.target)
+    own_history, requests, failures = [], [], []
+    future, pending = None, None
+    reservation = 0
+    epoch = 0
+    draining = False
+    drain_started = None
+    stage_seconds = Counter()
+    cohort_size = config['numerical_search']['cohort_size']
+    screening = config['numerical_search'].get('initial_screening')
+    time_share_recipe = config['numerical_search'].get('time_share_refinement')
+    time_share = None
+    async_refinement = bool(time_share_recipe and time_share_recipe.get('execution') == 'async_process')
+    inherit_thickness = config['numerical_search'].get('inherit_ga_thickness', False)
+    llm_refinement_candidates = []
+    if time_share_recipe is not None:
+        from .time_share_refinement import TimeShareScheduler
+        if screening is None:
+            raise ValueError('Time-share refinement requires initial screening')
+        if async_refinement:
+            from .async_refinement import AsyncTimeShareScheduler
+            time_share = AsyncTimeShareScheduler(time_share_recipe, seed)
+        else:
+            time_share = TimeShareScheduler(time_share_recipe, seed)
+        job_cost = time_share_recipe['initial_evaluations']
+    selector = None
+    if screening is not None:
+        from .screened_cohort import RefinementSelector
+        if screening['mode'] != 'fixed_thickness_then_selective_refinement':
+            raise ValueError('Unknown initial-screening mode')
+        if screening['refinements_per_cohort'] < 1 or not 10 <= screening['initial_thickness_nm'] <= 500:
+            raise ValueError('Invalid screening/refinement settings')
+        if sum(config['numerical_search']['mixture'].values()) != cohort_size:
+            raise ValueError('Proposal mixture must sum to cohort size')
+        selector = RefinementSelector() if time_share is None else None
+    cadence = config['communication']['eligible_epoch_stride']
+    max_candidates = config['communication']['candidates_per_round']
+    max_probes = config['communication']['exploratory_candidates_per_round']
+    round_reserve = max_probes + max_candidates*(1 + (job_cost if insertion and time_share is None else 0))
+    initialized = time.monotonic()-started
+    events = (path/'scheduler_events.jsonl').open('w', buffering=1)
+    designs = (path/'designs.jsonl').open('w', buffering=1)
+    cohorts = (path/'cohorts.jsonl').open('w', buffering=1)
+    refinement_journal = (path/'refinement_jobs.jsonl').open('w', buffering=1) if time_share else None
+
+    def reserved_total():
+        return reservation + (time_share.reserved if async_refinement else 0)
+
+    def event(kind, **values):
+        events.write(json.dumps({'event': kind, 'elapsed_seconds': time.monotonic()-started,
+                                'epoch': epoch, 'evaluation': meter.used, **values})+'\n')
+
+    def progress(status='running'):
+        write_json(path/'progress.json', {'status': status, 'target': target_name, 'method': method,
+            'seed': seed, 'epoch': epoch, 'evaluations': meter.used, 'budget': budget,
+            'reserved': reserved_total(), 'llm_reserved': reservation, 'requests_completed': len(requests),
+            'request_in_flight': pending is not None, 'draining': draining,
+            'llm_probe_evaluations': meter.source_counts.get('llm_probe', 0),
+            'elapsed_seconds': time.monotonic()-started,
+            'best_loss': meter.best['loss'] if meter.best else None,
+            **({'refinement_scheduler': time_share.metrics()} if time_share else {})})
+
+    def commit(record):
+        reward = archive.add(record)
+        designs.write(json.dumps({**record, 'reward': reward, 'cohort': epoch})+'\n')
+        return reward
+
+    def log_refinement(details):
+        refinement_journal.write(json.dumps(details, allow_nan=False)+'\n')
+        if details['request_round'] is not None:
+            request = next(r for r in requests if r['round'] == details['request_round'])
+            request['refinement_charged_evaluations'] += details['evaluations']
+            request['shared_scheduler_jobs'] = request.get('shared_scheduler_jobs', 0)+1
+
+    def collect_refinements(protected_cohort=0):
+        if not async_refinement:
+            return []
+        results = time_share.poll(meter, reservation+protected_cohort, commit, log_refinement)
+        stage_seconds['numerical_refinement'] = time_share.fit_seconds
+        if results:
+            write_json(path/'requests.json', requests)
+            event('refinements_collected', jobs=len(results), scheduler=time_share.metrics())
+        return results
+
+    def serve_probes():
+        nonlocal reservation
+        while True:
+            try:
+                candidate, response = broker.pending.get_nowait()
+            except queue.Empty:
+                return
+            if response.done():
+                continue
+            before = meter.used
+            t = time.monotonic()
+            try:
+                if pending is None or pending['probe_attempts'] >= max_probes:
+                    raise RuntimeError('No probe reservation available')
+                pending['probe_attempts'] += 1
+                result = meter.score(candidate, 'llm_probe')
+                pending['probe_successes'] += 1
+                response.set_result(result)
+            except Exception as exc:
+                if pending is not None:
+                    pending['probe_errors'].append(f'{type(exc).__name__}: {exc}')
+                response.set_exception(exc)
+            finally:
+                charged = meter.used-before
+                reservation -= charged
+                if pending is not None:
+                    pending['probe_charged_evaluations'] += charged
+                stage_seconds['probe_evaluations'] += time.monotonic()-t
+                event('probe_serviced', charged=charged, reserved=reservation)
+                assert reservation >= 0 and meter.used+reserved_total() <= budget
+
+    def merge_ready(block=False):
+        nonlocal future, pending, reservation
+        if future is None:
+            return
+        if block:
+            last_progress = 0.
+            while not future.done():
+                serve_probes()
+                collect_refinements()
+                if time.monotonic()-last_progress > 1.:
+                    progress(); last_progress = time.monotonic()
+                time.sleep(.05)
+        if not future.done():
+            return
+        serve_probes()
+        info = pending
+        info['completed_epoch'] = epoch
+        info['evaluation_at_arrival'] = meter.used
+        info['collected_elapsed_seconds'] = time.monotonic()-started
+        try:
+            candidates, probes, workspace, finished_at = future.result()
+            info.update(status='completed', accepted=len(candidates), workspace=workspace,
+                        turnaround_seconds=finished_at-info['launch_elapsed_seconds'],
+                        completed_elapsed_seconds=finished_at)
+            own_history.extend(probes)
+        except Exception as exc:
+            candidates = []
+            info.update(status='request_error', error=f'{type(exc).__name__}: {exc}', accepted=0,
+                        turnaround_seconds=time.monotonic()-started-info['launch_elapsed_seconds'])
+            workspace = getattr(client, 'last_workspace', None)
+            if workspace:
+                info['workspace'] = str(workspace.path)
+                probe_file = workspace.path/'exploratory_evaluations.json'
+                if probe_file.exists():
+                    own_history.extend(json.loads(probe_file.read_text()))
+        info.update(direct_charged_evaluations=0, refinement_charged_evaluations=0,
+                    admission_updates=0)
+        for candidate in candidates:
+            before = meter.used
+            t = time.monotonic()
+            try:
+                record = meter.score(candidate, 'llm_direct')
+                own_history.append(record)
+                info['direct_charged_evaluations'] += meter.used-before
+                reservation -= meter.used-before
+                if insertion:
+                    if time_share is not None:
+                        record['request_round'] = info['round']
+                    revision = archive.revision
+                    commit(record)
+                    info['admission_updates'] += archive.revision > revision
+                    if time_share is not None:
+                        llm_refinement_candidates.append(record)
+                    else:
+                        before = meter.used
+                        refined = meter.refine(record['materials'], llm_rng, steps=steps,
+                                               first_nm=record['thickness_nm'], source='llm_refined')
+                        if selector is not None:
+                            selector.note(record['materials'])
+                        used = meter.used-before
+                        reservation -= used
+                        info['refinement_charged_evaluations'] += used
+                        revision = archive.revision
+                        commit(refined)
+                        info['admission_updates'] += archive.revision > revision
+            except Exception:
+                # Infrastructure/numerical failures are explicit run failures;
+                # no silent partial refinement or replacement proposal.
+                raise
+            finally:
+                stage_seconds['llm_direct_and_refinement'] += time.monotonic()-t
+            assert reservation >= 0 and meter.used+reserved_total() <= budget
+        info['evaluation_after_insertion'] = meter.used
+        info['unused_reservation_released'] = reservation
+        reservation = 0
+        requests.append(info)
+        event('round_merged', round=info['round'], probe_count=info['probe_charged_evaluations'])
+        pending, future = None, None
+        write_json(path/'requests.json', requests)
+        write_json(path/'llm_history.json', own_history)
+
+    def launch():
+        nonlocal future, pending, reservation
+        if not client or draining or epoch % cadence:
+            return
+        if future is not None:
+            event('cadence_skipped_busy')
+            return
+        if meter.remaining < round_reserve + job_cost + (time_share.reserved if async_refinement else 0):
+            event('cadence_skipped_budget')
+            return
+        initial = len(requests) == 0
+        expose = returns and not initial
+        kwargs = dict(target=target, task_kind=entry['kind'], initial=initial,
+            own_history=copy.deepcopy(own_history),
+            numerical_records=copy.deepcopy(archive.ranked()) if expose else None,
+            numerical_state={'cohort': epoch, 'archive_size': len(archive.entries),
+                'descriptor': ['layer count', 'distinct material count'],
+                'visited_regions': len(archive.visits),
+                'context_vector': archive.context(meter.used+round_reserve+(time_share.reserved if async_refinement else 0), budget),
+                'charged_evaluations': meter.used, 'evaluation_ceiling': budget,
+                'imitation_pool_limit':30, 'imitation_minibatch_limit':16,
+                'imitation_objective_weight':.1} if expose else None)
+        reservation = round_reserve
+        pending = {'round': len(requests)+1, 'launch_epoch': epoch, 'evaluation_at_start': meter.used,
+            'launch_elapsed_seconds': time.monotonic()-started,
+            'return_context_exposed': expose, 'reserved_initial': reservation,
+            'probe_attempts':0, 'probe_successes':0, 'probe_charged_evaluations':0, 'probe_errors':[]}
+        def background():
+            candidates, probes, workspace = round_function(client, broker, **kwargs)
+            return candidates, probes, workspace, time.monotonic()-started
+        future = executor.submit(background)
+        event('round_launched', round=pending['round'], reserved=reservation)
+
+    try:
+        progress()
+        while True:
+            serve_probes()
+            merge_ready()
+            collect_refinements()
+            launch()
+            free = meter.remaining-reserved_total()
+            initial_cost = 1 if screening is not None else job_cost
+            if free < initial_cost:
+                draining = True
+                if future is not None:
+                    if drain_started is None:
+                        drain_started = time.monotonic()
+                    event('terminal_drain_start')
+                    merge_ready(block=True)
+                    continue
+                if async_refinement and time_share.pending:
+                    if drain_started is None:
+                        drain_started = time.monotonic()
+                    time.sleep(.01)
+                    continue
+                break
+            count = min(cohort_size, free//initial_cost)
+            context = archive.context(meter.used+reserved_total(), budget)
+            t = time.monotonic()
+            mixture = config['numerical_search']['mixture']
+            nrl = min(mixture['rl'], count)
+            proposed = [(s, 'rl') for s in policy.sample(nrl, context)]
+            for i in range(nrl, count):
+                proposed.append((mutate(archive.parent(rng), rng, inherit_thickness=inherit_thickness,
+                                        initial_thickness_nm=screening['initial_thickness_nm'] if screening else 100.), 'ga')
+                                if i < mixture['rl']+mixture['ga'] and archive.entries
+                                else (random_sequence(rng), 'random'))
+            stage_seconds['proposal_generation'] += time.monotonic()-t
+            rewards, rl_sequences, rl_rewards = [], [], []
+            screened_records = []
+            for index, (proposal, source) in enumerate(proposed):
+                materials = proposal['materials'] if isinstance(proposal, dict) else proposal
+                serve_probes()
+                collect_refinements((len(proposed)-index)*initial_cost)
+                t = time.monotonic()
+                if screening is None:
+                    record = meter.refine(materials, rng, steps=steps, source=source,
+                                          first_nm=proposal['thickness_nm'] if isinstance(proposal, dict) else None)
+                else:
+                    candidate = proposal if isinstance(proposal, dict) else {'materials': materials,
+                        'thickness_nm': [screening['initial_thickness_nm']]*len(materials)}
+                    record = meter.score(candidate, source+'_screen')
+                    screened_records.append(record)
+                reward = commit(record)
+                stage_seconds['numerical_screening' if screening is not None else 'numerical_refinement'] += time.monotonic()-t
+                rewards.append(reward)
+                if source == 'rl':
+                    rl_sequences.append(materials); rl_rewards.append(reward)
+                assert meter.used+reserved_total() <= budget
+            collect_refinements()
+            t = time.monotonic()
+            top = archive.ranked(30)
+            indices = rng.choice(len(top), min(16,len(top)), replace=False) if top else []
+            metrics = policy.update(rl_sequences, rl_rewards, context, [top[i] for i in indices])
+            stage_seconds['policy_training'] += time.monotonic()-t
+            refinements = []
+            if time_share is not None:
+                candidates = [*screened_records, *llm_refinement_candidates]
+                llm_refinement_candidates.clear()
+                refinements = time_share.run(candidates, meter, reservation, commit, log_refinement, epoch)
+                stage_seconds['numerical_refinement'] = time_share.fit_seconds
+                write_json(path/'requests.json', requests)
+                event('refinement_admission', candidate_count=len(candidates), admitted=len(refinements),
+                      scheduler=time_share.metrics())
+            if selector is not None:
+                slots = min(screening['refinements_per_cohort'], (meter.remaining-reservation)//job_cost)
+                selected = selector.select(screened_records, slots, rng)
+                for candidate in selected:
+                    serve_probes()
+                    t = time.monotonic()
+                    source = candidate['source'].removesuffix('_screen')+'_refined'
+                    refined = meter.refine(candidate['materials'], rng, steps=steps,
+                                          first_nm=candidate['thickness_nm'], source=source)
+                    selector.note(candidate['materials'])
+                    refined['refinement_selection'] = candidate['refinement_selection']
+                    refined['screening_evaluation'] = candidate['evaluation']
+                    commit(refined)
+                    refinements.append({'materials': candidate['materials'],
+                        'selection': candidate['refinement_selection'],
+                        'previous_refinements': candidate['previous_refinements'],
+                        'screening_loss': candidate['loss'], 'refined_loss': refined['loss'],
+                        'screening_evaluation': candidate['evaluation'], 'evaluation': meter.used})
+                    stage_seconds['numerical_refinement'] += time.monotonic()-t
+                    assert meter.used+reservation <= budget
+            epoch += 1
+            cohorts.write(json.dumps({'cohort':epoch, 'evaluation':meter.used, 'context':context,
+                'rewards':rewards, 'metrics':metrics, 'archive_size':len(archive.entries),
+                'elapsed_seconds':time.monotonic()-started, 'llm_pending':future is not None,
+                **({'screened_proposals':len(screened_records), 'refinements':refinements,
+                    **({'refinement_scheduler':time_share.metrics()} if time_share else {})}
+                   if screening is not None else {})})+'\n')
+            progress()
+        assert reserved_total() == 0 and future is None and meter.used <= budget
+        assert not async_refinement or time_share.pending == 0
+        if async_refinement:
+            # Reap the worker before CPU accounting so its work is included.
+            time_share.close()
+        elapsed = time.monotonic()-started
+        assert sum(r['probe_charged_evaluations'] for r in requests) == meter.source_counts.get('llm_probe',0)
+        summary = {'status':'completed', 'target':target_name, 'method':method, 'seed':seed,
+            'channels':{'insertion':insertion,'return':returns}, 'cohorts':epoch,
+            'charged_evaluations':meter.used, 'unused_allowance':meter.remaining,
+            'source_counts':dict(meter.source_counts), 'elapsed_seconds':elapsed,
+            'initialization_seconds':initialized, 'local_cpu_seconds_including_children':cpu_seconds()-cpu_start,
+            'stage_seconds':dict(stage_seconds),
+            'terminal_drain_seconds':time.monotonic()-drain_started if drain_started else 0.,
+            'llm_rounds':len(requests), 'request_failures':sum(r['status']!='completed' for r in requests),
+            'llm_probe_evaluations':meter.source_counts.get('llm_probe',0),
+            'requests':requests, 'best':meter.best, 'archive_size':len(archive.entries),
+            'cpu_affinity':sorted(os.sched_getaffinity(0)), 'failures':failures}
+        if selector is not None:
+            summary['initial_screening'] = screening
+            summary['refinement_jobs_completed'] = sum(selector.completed.values())
+            write_json(path/'refinement_counts.json', dict(selector.completed))
+        if time_share is not None:
+            summary['initial_screening'] = screening
+            summary['refinement_scheduler'] = time_share.metrics()
+            summary['refinement_jobs_completed'] = time_share.completed_jobs
+            summary['time_share_recipe'] = time_share_recipe
+            write_json(path/'refinement_counts.json', dict(time_share.selector.completed))
+        write_json(path/'archive.json', archive.ranked(len(archive.entries)))
+        torch.save({'model':policy.state_dict(),'optimizer':policy.optimizer.state_dict(),'baseline':policy.baseline}, path/'policy.pt')
+        summary['reference_checks'] = verify_designs(meter,target,{'terminal':meter.best})
+        isolation = check_request_isolation(path, requests)
+        if isolation['validation_issues']:
+            write_json(path/'execution_check.json', isolation)
+            raise RuntimeError('Request isolation audit failed: '+repr(isolation['validation_issues']))
+        write_json(path/'summary.json',summary)
+        write_json(path/'execution_check.json', {**isolation, 'probe_accounting_verified':True,
+            'budget_verified':True,'reference_discrepancies':[r for r in summary['reference_checks'] if not r['agrees']]})
+        progress('completed')
+        return summary
+    except BaseException as exc:
+        write_json(path/'failure.json', {'error':str(exc),'traceback':traceback.format_exc()})
+        progress('failed')
+        raise
+    finally:
+        if async_refinement:
+            time_share.close()
+        if refinement_journal is not None:
+            refinement_journal.close()
+        broker.close()
+        if executor:
+            executor.shutdown(wait=True)
+        events.close(); designs.close(); cohorts.close(); meter.close()
+
+
+class DualStop(Exception):
+    pass
+
+
+class DualEndpointMeter(MeteredSimulator):
+    def __init__(self, path, target, *, started, seconds, evaluations):
+        super().__init__(path,target,2**63-1)
+        self.started, self.seconds, self.evaluation_target = started, seconds, evaluations
+        self.best_time = self.best_evaluations = None
+
+    def check_stop(self):
+        if self.used >= self.evaluation_target and time.monotonic()-self.started >= self.seconds:
+            raise DualStop()
+
+    def evaluate(self,*args,**kwargs):
+        self.check_stop()
+        result = super().evaluate(*args,**kwargs)
+        if self.best['elapsed_seconds'] <= self.seconds:
+            self.best_time = self.best
+        if self.best['evaluation'] <= self.evaluation_target:
+            self.best_evaluations = self.best
+        self.check_stop()
+        return result
+
+
+def run_optogpt(output,target_name,seed,*,started=None):
+    from .optogpt_baseline import OptoGPT
+    from .walltime_benchmark import sample_pool
+    output=Path(output); config=json.loads((output/'protocol.json').read_text())
+    ref_path=output/'targets'/target_name/'runs'/f'full-seed-{seed:03d}'
+    reference=json.loads((ref_path/'summary.json').read_text())
+    if reference['status']!='completed':raise ValueError('Full-duplex reference must be complete')
+    path=ref_path.with_name(f'optogpt-seed-{seed:03d}');path.mkdir(parents=True,exist_ok=False)
+    started=time.monotonic() if started is None else started
+    cpu_start=0.;torch.set_num_threads(1);torch.manual_seed(seed)
+    target=np.load(output/'targets'/target_name/'target.npy')
+    meter=DualEndpointMeter(path,target,started=started,seconds=reference['elapsed_seconds'],
+                            evaluations=config['search_budget']['charged_spectrum_ceiling'])
+    rng=np.random.default_rng(seed);raw=refined=block=0;topologies=set();stages=Counter()
+    def progress(stage):
+        write_json(path/'progress.json',{'status':'running','stage':stage,'target':target_name,'method':'optogpt',
+            'seed':seed,'evaluations':meter.used,'elapsed_seconds':time.monotonic()-started,
+            'time_budget_seconds':meter.seconds,'raw_candidates':raw,'refined_candidates':refined,
+            'best_loss':meter.best['loss'] if meter.best else None})
+    try:
+        t=time.monotonic();model=OptoGPT(config['checkpoint_dir']);stages['model_loading']=time.monotonic()-t
+        with (path/'direct_candidates.jsonl').open('w',buffering=1) as direct_file, (path/'designs.jsonl').open('w',buffering=1) as designs:
+            try:
+                while True:
+                    with timed_stage(stages,'generation'):
+                        candidates=sample_pool(model,target,seed,block,meter.check_stop,progress,config['optogpt']['pool_size'])
+                    direct=[]
+                    with timed_stage(stages,'direct_scoring'):
+                        for i,candidate in enumerate(candidates):
+                            record={**meter.score(candidate,'optogpt_direct'),'pool':block,'candidate_index':i}
+                            direct.append(record);direct_file.write(json.dumps(record)+'\n');raw+=1
+                            topologies.add(tuple(candidate['materials']))
+                    with timed_stage(stages,'refinement'):
+                        for candidate in sorted(direct,key=lambda r:(r['loss'],r['candidate_index'])):
+                            record=meter.refine(candidate['materials'],rng,steps=config['refinement']['updates_per_start'],
+                                                first_nm=candidate['thickness_nm'],source='optogpt_refined')
+                            refined+=1;designs.write(json.dumps({**record,'pool':block})+'\n');progress('refinement')
+                    block+=1
+            except DualStop:
+                pass
+        elapsed=time.monotonic()-started
+        assert meter.best_time is not None and meter.best_evaluations is not None
+        summary={'status':'completed','target':target_name,'method':'optogpt','seed':seed,
+            'elapsed_seconds':elapsed,'time_budget_seconds':meter.seconds,
+            'reference_full_loss':reference['best']['loss'],'reference_full_evaluations':reference['charged_evaluations'],
+            'charged_evaluations':meter.used,'source_counts':dict(meter.source_counts),
+            'best':meter.best,'best_at_time':meter.best_time,'best_at_evaluations':meter.best_evaluations,
+            'raw_candidates':raw,'refined_candidates':refined,'completed_pools':block,
+            'candidate_counts_note':'Completed direct scores and complete four-start jobs; charged counts also include the final partial job.',
+            'distinct_topologies':len(topologies),'stage_seconds':dict(stages),
+            'local_cpu_seconds_including_children':cpu_seconds()-cpu_start,
+            'cpu_affinity':sorted(os.sched_getaffinity(0))}
+        summary['reference_checks']=verify_designs(meter,target,{'time':meter.best_time,'evaluations':meter.best_evaluations})
+        write_json(path/'summary.json',summary)
+        write_json(path/'execution_check.json',{'validation_issues':[], 'reference_discrepancies':[r for r in summary['reference_checks'] if not r['agrees']]})
+        write_json(path/'progress.json',{k:v for k,v in summary.items() if k not in ['best','best_at_time','best_at_evaluations']})
+        return summary
+    except BaseException as exc:
+        write_json(path/'failure.json',{'error':str(exc),'traceback':traceback.format_exc()});raise
+    finally:meter.close()

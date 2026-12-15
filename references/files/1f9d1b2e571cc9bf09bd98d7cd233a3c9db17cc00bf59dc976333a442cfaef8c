@@ -1,0 +1,75 @@
+"""Read usage from the existing Harness session journal; no billing requests."""
+import json
+from pathlib import Path
+import subprocess
+
+TOKEN_KEYS = ("inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens", "reasoningTokens")
+
+
+def collect_usage(dsh_home, workspace, session_ids=None):
+    root = Path(dsh_home) / "sessions"
+    rows = []
+    if not root.exists():
+        return {"sessions": [], "missing_session_ids": list(session_ids or [])}
+    for folder in root.iterdir():
+        if not folder.is_dir() or Path(workspace).name not in folder.name:
+            continue
+        for session in folder.iterdir():
+            if session_ids is not None and session.name not in session_ids:
+                continue
+            journals = [session / name for name in ("session.jsonl", "session.jsonl.zstd", "session.jsonl.zst")]
+            journal = next((p for p in journals if p.is_file()), None)
+            if journal is None:
+                continue
+            messages, chunks, models, starts = {}, {}, set(), set()
+            errors = 0
+            content = journal.read_text() if journal.suffix == ".jsonl" else subprocess.run(
+                ["zstd", "-dc", str(journal)], check=True, capture_output=True, text=True).stdout
+            for line in content.splitlines():
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                typ, data = event.get("type"), event.get("data", {})
+                key = (data.get("turn"), data.get("step"))
+                if typ == "step/start":
+                    starts.add(key)
+                elif typ == "request/error":
+                    errors += 1
+                elif typ == "assistant/message":
+                    model = data.get("message", {}).get("source", {}).get("model")
+                    if model:
+                        models.add(model)
+                    if data.get("usage"):
+                        messages[key] = data["usage"]
+                elif typ == "assistant/chunk" and data.get("chunk", {}).get("type") == "usage":
+                    if data["chunk"].get("usage"):
+                        chunks[key] = data["chunk"]["usage"]
+            usage = {**chunks, **messages}
+            rows.append({"session_id": session.name, "journal": str(journal),
+                "reported_model_identifiers": sorted(models), "steps": len(starts),
+                "usage_records": len(usage), "request_errors": errors,
+                "steps_without_usage": len(starts - set(usage)),
+                **{key: sum(u.get(key, 0) or 0 for u in usage.values()) for key in TOKEN_KEYS}})
+    return {"sessions": rows, "missing_session_ids": sorted(set(session_ids or []) - {r["session_id"] for r in rows}),
+            "note": "Reported model identifiers are not immutable weight-version guarantees. Reasoning tokens are included in output, not added again."}
+
+
+def campaign_usage(output, dsh_home):
+    """Reconstruct usage, including failed stages, without altering run artifacts."""
+    from .search import write_json
+    rows = []
+    missing = []
+    for workspace in Path(output).glob("runs/*/workspaces/*"):
+        parsed = collect_usage(dsh_home, workspace)
+        if not parsed["sessions"]:
+            missing.append(str(workspace))
+        for row in parsed["sessions"]:
+            rows.append({"run": workspace.parent.parent.name, "workspace": str(workspace), **row})
+    result = {"sessions": rows, "missing_workspaces": missing,
+              "totals": {key: sum(row[key] for row in rows) for key in TOKEN_KEYS},
+              "notes": ["Includes currently flushed usage in unfinished sessions.",
+                        "Compressed and plain session journals are supported; original run artifacts remain unchanged.",
+                        "No price assumption is applied; output tokens already include reasoning tokens."]}
+    write_json(Path(output) / "analysis" / "llm_usage.json", result)
+    return result

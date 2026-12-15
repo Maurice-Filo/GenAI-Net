@@ -1,0 +1,212 @@
+"""Single-worker adaptation of the CRN measured-time admission/continuation rule.
+
+The optical projected AdaGrad update is retained. Four starts are screened,
+then the best two share a topology-level budget and resumable continuation.
+"""
+from collections import Counter
+import hashlib
+import math
+import time
+
+import numpy as np
+import torch
+
+from .design import spectral_loss
+from .screened_cohort import RefinementSelector
+from .search import refine_candidate, topology_key
+
+
+class FullRefinement:
+    """One complete optical four-start optimization under a time reservation."""
+    def __init__(self, meter, candidate, seed, source, steps):
+        self.meter, self.candidate, self.source = meter, candidate, source
+        self.rng, self.steps = np.random.default_rng(seed), steps
+        self.best, self.states, self.total_evaluations = None, None, 0
+
+    def phase(self, budget):
+        if self.best is not None or budget != 4*(self.steps+1):
+            raise ValueError('Full optical refinement requires one complete four-start allowance')
+        self.best = refine_candidate(self.meter, self.candidate['materials'], self.rng,
+            steps=self.steps, first_nm=self.candidate['thickness_nm'], source=self.source)
+        self.total_evaluations = self.best['evaluations']
+        return {**self.best, 'total_refinement_evaluations': self.total_evaluations}
+
+    def checkpoint(self):
+        return []  # Complete jobs have no continuation state.
+
+
+def make_refiner(meter, candidate, seed, source, recipe):
+    if recipe.get('refinement_mode', 'staged') == 'full_multistart':
+        return FullRefinement(meter, candidate, seed, source, recipe['updates_per_start'])
+    return StagedRefinement(meter, candidate, seed, source)
+
+
+class StagedRefinement:
+    def __init__(self, meter, candidate, seed, source):
+        self.meter, self.candidate, self.source = meter, candidate, source
+        self.materials = list(candidate['materials'])
+        self.rng = np.random.default_rng(seed)
+        self.states = None
+        self.best = None
+        self.total_evaluations = 0
+        meter.job += 1
+        self.job = meter.job
+
+    def _evaluate(self, state):
+        p = torch.tensor(state['p'], dtype=torch.float64, requires_grad=True)
+        self.meter.source, self.meter.job = self.source, self.job
+        spectrum = self.meter.evaluate(self.materials, p*100.)
+        loss = spectral_loss(spectrum, self.meter.target)
+        loss.backward()
+        if not torch.isfinite(p.grad).all():
+            raise FloatingPointError('Nonfinite staged thickness gradient')
+        self.total_evaluations += 1
+        value = float(loss.detach())
+        state['gradient'] = p.grad.detach().numpy().copy()
+        state['loss'] = value
+        state['best_loss'] = min(state.get('best_loss', math.inf), value)
+        if self.best is None or value < self.best['loss']:
+            self.best = {'materials': self.materials, 'thickness_nm': (p.detach()*100.).tolist(),
+                         'loss': value, 'R': spectrum.R.detach().tolist(), 'T': spectrum.T.detach().tolist(),
+                         'source': self.source, 'best_evaluation': self.meter.used}
+
+    def phase(self, budget):
+        if budget < 1 or self.meter.remaining < budget:
+            raise ValueError('Insufficient phase allowance')
+        before = self.total_evaluations
+        if self.states is None:
+            supplied = np.asarray(self.candidate['thickness_nm'], dtype=float)/100.
+            vectors = [supplied, supplied*np.exp(self.rng.normal(0, .5, len(supplied))),
+                       *np.exp(self.rng.uniform(np.log(.1), np.log(5.), (2, len(supplied))))]
+            self.states, seen = [], set()
+            for vector in vectors:
+                vector = np.clip(vector, .1, 5.)
+                key = tuple(vector)
+                if key in seen:
+                    continue
+                if self.total_evaluations-before >= budget:
+                    break
+                seen.add(key)
+                state = {'p': vector.copy(), 'accumulator': np.zeros(len(vector)), 'updates': 0}
+                self._evaluate(state)
+                self.states.append(state)
+        self.states.sort(key=lambda s: s['best_loss'])
+        self.states = self.states[:2]
+        for index, state in enumerate(self.states):
+            available = budget-(self.total_evaluations-before)
+            allocation = available//(len(self.states)-index)
+            for _ in range(allocation):
+                # PyTorch AdaGrad defaults: lr=.1, eps=1e-10, zero initial accumulator.
+                g = state['gradient']
+                state['accumulator'] += g*g
+                state['p'] = np.clip(state['p']-.1*g/(np.sqrt(state['accumulator'])+1e-10), .1, 5.)
+                state['updates'] += 1
+                self._evaluate(state)
+        used = self.total_evaluations-before
+        assert used == budget
+        return {**self.best, 'evaluation': self.meter.used, 'evaluations': used,
+                'total_refinement_evaluations': self.total_evaluations}
+
+    def checkpoint(self):
+        return [{k: v.tolist() if isinstance(v, np.ndarray) else v for k, v in s.items()}
+                for s in self.states]
+
+
+class TimeShareScheduler:
+    def __init__(self, recipe, seed):
+        self.recipe = recipe
+        self.seed = seed
+        self.selector = RefinementSelector()
+        self.rng = np.random.default_rng(np.random.SeedSequence([seed, 91021]))
+        self.fit_seconds = 0.
+        self.job_estimate = 1.
+        self.completed_jobs = 0
+        self.continuations = 0
+        self.search_seconds = 0.
+        self.dispatched_sources = Counter()
+        self.clock = time.monotonic
+        if not 0 < recipe['compute_share'] < 1:
+            raise ValueError('Invalid refinement share')
+        if min(recipe['admissions'], recipe['initial_evaluations']) < 1:
+            raise ValueError('Invalid refinement limits')
+        if recipe['continuations_per_cohort'] < 0 or recipe['continuation_evaluations'] < 0:
+            raise ValueError('Invalid continuation limits')
+        if recipe['continuations_per_cohort'] and recipe['continuation_evaluations'] < 1:
+            raise ValueError('Continuations require a positive allowance')
+        mode = recipe.get('refinement_mode', 'staged')
+        if mode not in ('staged', 'full_multistart'):
+            raise ValueError('Unknown refinement mode')
+        if mode == 'full_multistart':
+            steps = recipe['updates_per_start']
+            if (steps < 0 or recipe['initial_evaluations'] != 4*(steps+1)
+                    or recipe['continuations_per_cohort'] or recipe['continuation_evaluations']):
+                raise ValueError('Full multistart mode requires complete jobs without continuation')
+
+    def credit(self):
+        f = self.recipe['compute_share']
+        return f/(1-f)*self.search_seconds-self.fit_seconds
+
+    def admission_limit(self):
+        limit = max(0, math.floor(self.credit()/self.job_estimate))
+        return min(limit, self.recipe['admissions'], 1 if not self.completed_jobs else self.recipe['admissions'])
+
+    def metrics(self):
+        total = self.fit_seconds+self.search_seconds
+        return {'search_evaluation_seconds': self.search_seconds, 'refinement_worker_seconds': self.fit_seconds,
+                'target_refinement_share': self.recipe['compute_share'],
+                'measured_refinement_share': self.fit_seconds/total if total else 0.,
+                'remaining_time_credit_seconds': self.credit(), 'job_estimate_seconds': self.job_estimate,
+                'completed_jobs': self.completed_jobs, 'continuations': self.continuations,
+                'dispatched_sources': dict(self.dispatched_sources)}
+
+    def run(self, candidates, meter, reserved, commit, journal, cohort):
+        self.search_seconds = sum(v for source, v in meter.source_seconds.items()
+                                  if source in ['rl_screen', 'ga_screen', 'random_screen'])
+        minimum = self.recipe['initial_evaluations']
+        limit = min(self.admission_limit(), (meter.remaining-reserved)//minimum)
+        chosen = self.selector.select(candidates, limit, self.rng, floor_quality=True)
+        results, extended = [], 0
+        for candidate in chosen:
+            available = meter.remaining-reserved
+            if available < minimum:
+                break
+            key = topology_key(candidate['materials'])
+            visits = self.selector.completed[key]
+            self.selector.note(candidate['materials'])
+            source = candidate['source'].removesuffix('_screen').removesuffix('_direct')+'_refined'
+            seed = int(hashlib.sha256(f'{self.seed}:{key}:{visits}'.encode()).hexdigest()[:8], 16)
+            fitter = make_refiner(meter, candidate, seed, source, self.recipe)
+            begun = self.clock()
+            initial = fitter.phase(minimum)
+            improves = initial['loss'] < candidate['loss']
+            # Same valid-result improvement-or-first-visit eligibility as JuliaFitPool.
+            eligible = math.isfinite(initial['loss']) and (improves or visits == 0)
+            continued = (eligible and extended < self.recipe['continuations_per_cohort']
+                         and self.credit() > 0
+                         and meter.remaining-reserved >= self.recipe['continuation_evaluations'])
+            final = fitter.phase(self.recipe['continuation_evaluations']) if continued else initial
+            if continued:
+                extended += 1
+                self.continuations += 1
+            elapsed = self.clock()-begun
+            self.fit_seconds += elapsed
+            self.completed_jobs += 1
+            self.job_estimate = max(.001, elapsed if self.completed_jobs == 1 else .8*self.job_estimate+.2*elapsed)
+            self.dispatched_sources[candidate['source']] += 1
+            final.update(evaluations=fitter.total_evaluations, refinement_selection=candidate['refinement_selection'],
+                         original_evaluation=candidate['evaluation'], request_round=candidate.get('request_round'))
+            commit(final)
+            details = {'cohort': cohort, 'source': source, 'materials': candidate['materials'],
+                       'selection': candidate['refinement_selection'], 'previous_refinements': visits,
+                       'initial_loss': candidate['loss'], 'phase_one_loss': initial['loss'], 'final_loss': final['loss'],
+                       'initial_evaluations': initial['evaluations'],
+                       'continuation_evaluations': final['evaluations']-initial['evaluations'] if continued else 0,
+                       'continued': continued, 'improved_initial_phase': improves, 'first_refinement': visits == 0,
+                       'evaluations': fitter.total_evaluations, 'evaluation': meter.used,
+                       'worker_seconds': elapsed, 'time_credit_after_seconds': self.credit(),
+                       'request_round': candidate.get('request_round'), 'states': fitter.checkpoint(),
+                       'refinement_mode': self.recipe.get('refinement_mode', 'staged'),
+                       'starts_normalized': final.get('starts_normalized')}
+            journal(details)
+            results.append({k: v for k, v in details.items() if k != 'states'})
+        return results
